@@ -15,6 +15,7 @@ import com.music.bitchord.data.sources.addon.AddonQualityOption
 import com.music.bitchord.data.sources.addon.DetectedFormat
 import com.music.bitchord.data.sources.addon.SourceFormats
 import com.music.bitchord.data.sources.monochrome.MonochromeClient
+import com.music.bitchord.data.sources.monochrome.MonochromeEndpoints
 import com.music.bitchord.data.sources.monochrome.MonochromeSession
 import com.music.bitchord.data.settings.AudioQuality
 import com.music.bitchord.playback.audio.LosslessOutput
@@ -145,6 +146,7 @@ object SourceRegistry {
     fun init(context: Context) {
         // Same repair and degradation as AuthStore; see EncryptedPrefs.
         prefs = EncryptedPrefs.open(context, "bitchord_sources", "bitchord_sources_plain")
+        MonochromeEndpoints.init(context)
         MonochromeSession.init(context)
 
         val stored = prefs.getString(KEY_SOURCES, null)?.let(::decodeStored) ?: emptyList()

@@ -6,6 +6,7 @@ import com.music.bitchord.data.model.Song
 import com.music.bitchord.data.sources.addon.AddonQualityOption
 import com.music.bitchord.data.sources.monochrome.MonochromeClient
 import com.music.bitchord.data.sources.monochrome.MonochromeException
+import com.music.bitchord.data.sources.monochrome.MonochromeSession
 import com.music.bitchord.data.sources.monochrome.MonochromeStream
 import com.music.bitchord.data.sources.monochrome.MonochromeTrack
 import com.music.bitchord.playback.StreamContainer
@@ -64,6 +65,7 @@ class MonochromeSource(
         target: TrackMatcher.Target?,
     ): List<Song> = withContext(Dispatchers.IO) {
         if (query.isBlank()) return@withContext emptyList()
+        if (shouldSkipForPlayback(isPlaybackSubstitution = request != null)) return@withContext emptyList()
         val tracks = client.search(query).getOrElse { failure ->
             TrackLog.w(TAG, "${config.displayName}: search failed — ${failure.message}")
             return@withContext emptyList()
@@ -95,6 +97,7 @@ class MonochromeSource(
 
     override suspend fun stream(trackId: String, request: StreamRequest): SourceStream? =
         withContext(Dispatchers.IO) {
+            if (shouldSkipForPlayback(isPlaybackSubstitution = true)) return@withContext null
             val quality = requestedQuality(request)
             val answer = client.track(trackId, quality).getOrElse { failure ->
                 TrackLog.w(TAG, "${config.displayName}: stream failed for $trackId — ${failure.message}")
@@ -152,6 +155,14 @@ class MonochromeSource(
                 durationSec = rows[trackId]?.durationSec,
             )
         }
+
+    private fun shouldSkipForPlayback(isPlaybackSubstitution: Boolean): Boolean {
+        if (!client.isTracksApi) return false
+        if (client.isCoolingDown()) return true
+        return isPlaybackSubstitution &&
+            MonochromeSession.needsVerification.value &&
+            MonochromeSession.currentSession() == null
+    }
 
     private fun requestedQuality(request: StreamRequest): String = when (request) {
         is StreamRequest.Lossless -> config.activeQuality?.value ?: MonochromeClient.QUALITY_HI_RES

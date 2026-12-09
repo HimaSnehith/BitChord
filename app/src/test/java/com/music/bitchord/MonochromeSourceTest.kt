@@ -14,6 +14,7 @@ import com.music.bitchord.data.sources.StreamRequest
 import com.music.bitchord.data.sources.addon.DetectedFormat
 import com.music.bitchord.data.sources.addon.SourceFormats
 import com.music.bitchord.data.sources.monochrome.MonochromeClient
+import com.music.bitchord.data.sources.monochrome.MonochromeEndpoints
 import com.music.bitchord.data.sources.monochrome.MonochromeSession
 import com.music.bitchord.playback.StreamContainer
 import kotlinx.coroutines.runBlocking
@@ -61,6 +62,7 @@ class MonochromeSourceTest {
         AppSettings.dolbyAtmos.value = true
         Http.LocalManifests.clear()
         MonochromeSession.clear()
+        MonochromeEndpoints.resetForTest()
     }
 
     private fun baseUrl() = server.url("").toString().trimEnd('/')
@@ -415,5 +417,97 @@ class MonochromeSourceTest {
         assertNotNull(stream)
         assertEquals("${baseUrl()}/default/track/154049687815458816?s=sess-xyz", stream!!.url)
         assertEquals("flac", stream.format.codec)
+    }
+
+    @Test
+    fun `MonochromeEndpoints refreshFromGitHub updates apiRoot and challengeOrigin`() = runBlocking {
+        routes["/js/source-picker.js"] = {
+            MockResponse().setResponseCode(200).setBody("export const API_ROOT = 'https://api-new.monochrome.example';")
+        }
+        routes["/js/playback-session.js"] = {
+            MockResponse().setResponseCode(200).setBody(
+                "const SESSION_ENDPOINT = 'https://api-new.monochrome.example/session';\nconst CHALLENGE_ORIGIN = 'https://web-new.monochrome.example';",
+            )
+        }
+        routes["/INSTANCES.md"] = { MockResponse().setResponseCode(404) }
+
+        val changed = MonochromeEndpoints.refreshFromGitHub(
+            force = true,
+            sourcePickerUrl = "${baseUrl()}/js/source-picker.js",
+            playbackSessionUrl = "${baseUrl()}/js/playback-session.js",
+            instancesMdUrl = "${baseUrl()}/INSTANCES.md",
+        ).getOrThrow()
+
+        assertTrue(changed)
+        assertEquals("https://api-new.monochrome.example", MonochromeEndpoints.apiRoot())
+        assertEquals("https://web-new.monochrome.example", MonochromeEndpoints.challengeOrigin())
+        assertEquals("https://web-new.monochrome.example/challenge", MonochromeEndpoints.challengeUrl())
+        assertEquals("https://api-new.monochrome.example/session", MonochromeEndpoints.sessionEndpoint())
+        assertTrue(MonochromeClient.isMonochromeStBase("https://web-new.monochrome.example"))
+    }
+
+    @Test
+    fun `circuit breaker skips monochrome immediately during outage until health resets`() = runBlocking {
+        routes["/catalog/search/tracks"] = { MockResponse().setResponseCode(503) }
+        routes["/default/search/tracks"] = { MockResponse().setResponseCode(503) }
+
+        var now = 1_000L
+        val client = MonochromeClient(baseUrl(), useTracksApi = true, clockMs = { now })
+        val s = MonochromeSource(
+            SourceConfig(
+                id = "mono-st",
+                kind = SourceKind.MONOCHROME,
+                label = "Monochrome",
+                baseUrl = baseUrl(),
+            ),
+            client = client,
+        )
+
+        // First failed call triggers fallback endpoints (2 calls) and opens cooldown.
+        assertTrue(s.search("song a", limit = 5, waitForAll = false, request = StreamRequest.Lossless, target = null).isEmpty())
+        assertTrue(client.isCoolingDown())
+        val callsAfterFailure = synchronized(seen) { seen.size }
+
+        // Next track skips immediately with zero network requests while cooling down.
+        assertTrue(s.search("song b", limit = 5, waitForAll = false, request = StreamRequest.Lossless, target = null).isEmpty())
+        assertNull(s.stream("123", StreamRequest.Lossless))
+        assertEquals(callsAfterFailure, synchronized(seen) { seen.size })
+
+        // Once upstream recovers after cooldown elapses, search works again.
+        now += MonochromeClient.COOLDOWN_MS + 1L
+        assertFalse(client.isCoolingDown())
+        routes["/catalog/search/tracks"] = {
+            jsonResponse("""{"tracks":[{"trackId":"42","title":"Recovered","artistNames":["Artist"],"duration":200000,"playable":true}]}""")
+        }
+        val recovered = s.search("song c", limit = 5, waitForAll = false, request = StreamRequest.Lossless, target = null)
+        assertEquals(1, recovered.size)
+        assertEquals("Recovered", recovered.first().title)
+    }
+
+    @Test
+    fun `unverified session skips playback substitution at zero network cost`() = runBlocking {
+        routes["/catalog/search/tracks"] = {
+            jsonResponse("""{"tracks":[{"trackId":"42","title":"Song","artistNames":["Artist"],"duration":200000,"playable":true}]}""")
+        }
+        MonochromeSession.markNeedsVerification()
+
+        val client = MonochromeClient(baseUrl(), useTracksApi = true)
+        val s = MonochromeSource(
+            SourceConfig(
+                id = "mono-st",
+                kind = SourceKind.MONOCHROME,
+                label = "Monochrome",
+                baseUrl = baseUrl(),
+            ),
+            client = client,
+        )
+
+        // Playback substitution search & stream skip immediately (0 HTTP calls).
+        assertTrue(s.search("song", limit = 5, waitForAll = false, request = StreamRequest.Lossless, target = null).isEmpty())
+        assertNull(s.stream("42", StreamRequest.Lossless))
+        assertEquals(0, synchronized(seen) { seen.size })
+
+        // Explicit user search (request == null) still returns catalog results.
+        assertEquals(1, s.search("song", limit = 5, waitForAll = false, request = null, target = null).size)
     }
 }

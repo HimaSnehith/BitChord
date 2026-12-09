@@ -6,6 +6,7 @@ import android.webkit.JavascriptInterface
 import android.webkit.WebResourceRequest
 import android.webkit.WebView
 import android.webkit.WebViewClient
+import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -14,10 +15,12 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -27,11 +30,55 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.music.bitchord.R
+import com.music.bitchord.data.sources.SourceKind
 import com.music.bitchord.data.sources.SourceRegistry
+import com.music.bitchord.data.sources.monochrome.MonochromeClient
+import com.music.bitchord.data.sources.monochrome.MonochromeEndpoints
 import com.music.bitchord.data.sources.monochrome.MonochromeSession
 import dev.chrisbanes.haze.HazeState
 import kotlinx.coroutines.launch
+
+/**
+ * Coordinates startup/expiry verification prompts and hosts [MonochromeVerifyAlert]
+ * in its own composable scope to keep `BitChordApp`'s bytecode size small.
+ */
+@Composable
+fun MonochromeVerificationHost(hazeState: HazeState) {
+    val sourceConfigs by SourceRegistry.configs.collectAsStateWithLifecycle()
+    val needsVerify by MonochromeSession.needsVerification.collectAsStateWithLifecycle()
+    val verified by MonochromeSession.verified.collectAsStateWithLifecycle()
+    val verifyRequested by MonochromeSession.verifyRequested.collectAsStateWithLifecycle()
+    var promptedThisLaunch by rememberSaveable { mutableStateOf(false) }
+
+    LaunchedEffect(sourceConfigs, needsVerify, verified) {
+        val hasActiveMonochromeSt = sourceConfigs.any {
+            it.enabled &&
+                it.kind == SourceKind.MONOCHROME &&
+                MonochromeClient.isMonochromeStBase(it.baseUrl)
+        }
+        if (!hasActiveMonochromeSt) return@LaunchedEffect
+        val missingOrExpired = needsVerify || MonochromeSession.currentSession() == null
+        if (missingOrExpired && !promptedThisLaunch && !verifyRequested) {
+            promptedThisLaunch = true
+            MonochromeSession.requestVerification()
+        }
+    }
+
+    BackHandler(enabled = verifyRequested) { MonochromeSession.clearVerificationRequest() }
+
+    if (verifyRequested) {
+        MonochromeVerifyAlert(
+            hazeState = hazeState,
+            onVerified = {
+                promptedThisLaunch = false
+                MonochromeSession.clearVerificationRequest()
+            },
+            onDismiss = { MonochromeSession.clearVerificationRequest() },
+        )
+    }
+}
 
 /**
  * Visible WebView dialog for `monochrome.st`'s interactive Cloudflare Turnstile
@@ -147,7 +194,10 @@ fun MonochromeVerifyAlert(
                         )
                         loadDataWithBaseURL(
                             MonochromeSession.CHALLENGE_EMBED_ORIGIN,
-                            CHALLENGE_WRAPPER_HTML,
+                            challengeWrapperHtml(
+                                challengeUrl = MonochromeEndpoints.challengeUrl(),
+                                challengeOrigin = MonochromeEndpoints.challengeOrigin(),
+                            ),
                             "text/html",
                             "utf-8",
                             null,
@@ -166,7 +216,7 @@ fun MonochromeVerifyAlert(
     }
 }
 
-private const val CHALLENGE_WRAPPER_HTML = """
+private fun challengeWrapperHtml(challengeUrl: String, challengeOrigin: String): String = """
 <!doctype html>
 <html>
   <head>
@@ -175,14 +225,14 @@ private const val CHALLENGE_WRAPPER_HTML = """
   </head>
   <body style="margin:0;background:transparent;display:flex;justify-content:center;align-items:center;min-height:84px;">
     <iframe
-      src="https://monochrome.st/challenge"
+      src="$challengeUrl"
       title="Monochrome Verification"
       style="border:0;width:300px;height:65px;background:transparent;overflow:hidden;"
       scrolling="no"
     ></iframe>
     <script>
       window.addEventListener('message', function(e) {
-        if (e.origin !== 'https://monochrome.st') return;
+        if (e.origin !== '$challengeOrigin') return;
         var d = e.data;
         if (!d || d.type !== 'monochrome-challenge') return;
         if (window.MonochromeBridge) {

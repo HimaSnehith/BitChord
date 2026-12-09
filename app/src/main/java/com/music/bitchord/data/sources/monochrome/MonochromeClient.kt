@@ -25,8 +25,12 @@ import kotlinx.serialization.json.jsonPrimitive
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.OkHttpClient
 import okhttp3.Request
+import java.io.IOException
+import java.net.UnknownHostException
 import java.util.Base64
 import java.util.Locale
+import java.util.concurrent.TimeUnit
+import javax.net.ssl.SSLException
 
 /** Permanent client/config problem — retrying will not fix it. */
 class MonochromeException(message: String, cause: Throwable? = null) : Exception(message, cause)
@@ -93,10 +97,16 @@ sealed interface MonochromeStream {
  */
 class MonochromeClient(
     rawBaseUrl: String,
-    private val httpClient: OkHttpClient = Http.transportClient,
+    httpClient: OkHttpClient = Http.transportClient,
     private val useTracksApi: Boolean = isMonochromeStBase(rawBaseUrl),
+    private val clockMs: () -> Long = System::currentTimeMillis,
 ) {
     val baseUrl: String = normalizeBase(rawBaseUrl)
+    val isTracksApi: Boolean get() = useTracksApi
+    private val tracksApiUsesDynamicEndpoints: Boolean = isMonochromeStBase(rawBaseUrl)
+    private val requestClient: OkHttpClient = httpClient.newBuilder()
+        .callTimeout(CALL_TIMEOUT_SEC, TimeUnit.SECONDS)
+        .build()
 
     private val calls = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val instancesCache = SharedCalls<List<String>>(INSTANCES_TTL_MS, calls, ::logReuse)
@@ -106,20 +116,34 @@ class MonochromeClient(
     @Volatile
     private var lastWorkingInstance: String? = null
 
+    @Volatile
+    private var cooldownUntilMs: Long = 0L
+
+    fun isCoolingDown(): Boolean = cooldownUntilMs > clockMs()
+
+    private fun openCooldown() {
+        cooldownUntilMs = clockMs() + COOLDOWN_MS
+    }
+
+    private fun activeTracksBase(): String =
+        if (tracksApiUsesDynamicEndpoints) MonochromeEndpoints.apiRoot() else baseUrl
+
     private fun logReuse(line: String) = TrackLog.d(TAG, line)
 
     // ── Health & Instances ────────────────────────────────────────────────
 
     suspend fun health(): Result<String> = runCatching {
+        cooldownUntilMs = 0L
         if (useTracksApi) {
-            val payload = fetchTracksSearchJson(PROBE_QUERY, limit = 1)
+            val payload = fetchTracksSearchJsonWithDiscovery(PROBE_QUERY, limit = 1)
             if (!looksLikeTracksApiSearch(payload)) {
                 throw MonochromeException("monochrome.st did not answer with search JSON")
             }
             if (MonochromeSession.needsVerification.value) {
                 throw MonochromeException("Verification required — tap Verify Monochrome below")
             }
-            return@runCatching "monochrome.st"
+            val host = activeTracksBase().toHttpUrlOrNull()?.host ?: "monochrome.st"
+            return@runCatching host
         }
         val instances = resolveInstances()
         val (_, workingUrl) = callAcrossInstances(instances) { instance ->
@@ -135,14 +159,25 @@ class MonochromeClient(
     suspend fun search(query: String): Result<List<MonochromeTrack>> {
         val trimmed = query.trim()
         if (trimmed.isEmpty()) return Result.success(emptyList())
+        if (useTracksApi && isCoolingDown()) {
+            return Result.failure(MonochromeUnavailable("Monochrome is cooling down after a failure"))
+        }
         return searches.get(
             key = keyOf(trimmed),
-            describe = { "▶ monochrome search(${redact(baseUrl)}) q=\"$trimmed\"" },
+            describe = { "▶ monochrome search(${redact(activeTracksBase())}) q=\"$trimmed\"" },
         ) {
             runCatching {
                 if (useTracksApi) {
-                    val payload = fetchTracksSearchJson(trimmed, limit = 20)
-                    parseTracksApiSearch(payload)
+                    try {
+                        val payload = fetchTracksSearchJsonWithDiscovery(trimmed, limit = 20)
+                        cooldownUntilMs = 0L
+                        parseTracksApiSearch(payload)
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (e: Throwable) {
+                        if (shouldOpenCooldown(e)) openCooldown()
+                        throw e
+                    }
                 } else {
                     val instances = resolveInstances()
                     val (tracks, _) = callAcrossInstances(instances) { instance ->
@@ -155,7 +190,7 @@ class MonochromeClient(
         }.also { result ->
             result.onFailure { failure ->
                 if (failure !is CancellationException) {
-                    TrackLog.w(TAG, "monochrome search failed (${redact(baseUrl)}): ${failure.message}")
+                    TrackLog.w(TAG, "monochrome search failed (${redact(activeTracksBase())}): ${failure.message}")
                 }
             }
         }
@@ -164,15 +199,27 @@ class MonochromeClient(
     suspend fun track(trackId: String, quality: String): Result<MonochromeStream> {
         val cleanId = trackId.trim()
         if (cleanId.isEmpty()) return Result.failure(MonochromeException("Missing track id"))
+        if (useTracksApi && isCoolingDown()) {
+            return Result.failure(MonochromeUnavailable("Monochrome is cooling down after a failure"))
+        }
         val requestedQuality = quality.ifBlank { if (useTracksApi) QUALITY_LOSSLESS else QUALITY_HI_RES }
         val sessionTag = if (useTracksApi) MonochromeSession.currentSession().orEmpty().take(8) else ""
         return streams.get(
             key = keyOf(cleanId, requestedQuality, sessionTag),
-            describe = { "▶ monochrome track(${redact(baseUrl)}) id=$cleanId quality=$requestedQuality" },
+            describe = { "▶ monochrome track(${redact(activeTracksBase())}) id=$cleanId quality=$requestedQuality" },
         ) {
             runCatching {
                 if (useTracksApi) {
-                    fetchTracksPlayStream(cleanId, requestedQuality)
+                    try {
+                        val stream = fetchTracksPlayStreamWithDiscovery(cleanId, requestedQuality)
+                        cooldownUntilMs = 0L
+                        stream
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (e: Throwable) {
+                        if (shouldOpenCooldown(e)) openCooldown()
+                        throw e
+                    }
                 } else {
                     val instances = resolveInstances()
                     val (stream, _) = callAcrossInstances(instances) { instance ->
@@ -187,46 +234,101 @@ class MonochromeClient(
         }.also { result ->
             result.onFailure { failure ->
                 if (failure !is CancellationException) {
-                    TrackLog.w(TAG, "monochrome stream failed for $cleanId (${redact(baseUrl)}): ${failure.message}")
+                    TrackLog.w(TAG, "monochrome stream failed for $cleanId (${redact(activeTracksBase())}): ${failure.message}")
                 }
             }
         }
     }
 
-    private suspend fun fetchTracksSearchJson(query: String, limit: Int): JsonObject {
-        val catalogUrl = tracksEndpoint(baseUrl, listOf("catalog", "search", "tracks"), mapOf("q" to query, "limit" to limit.toString()))
+    private suspend fun fetchTracksSearchJsonWithDiscovery(query: String, limit: Int): JsonObject {
+        val currentBase = activeTracksBase()
+        return try {
+            fetchTracksSearchJson(currentBase, query, limit)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Throwable) {
+            if (tracksApiUsesDynamicEndpoints && shouldRefreshEndpoints(e) &&
+                MonochromeEndpoints.refreshFromGitHub(httpClient = requestClient).getOrDefault(false)
+            ) {
+                fetchTracksSearchJson(activeTracksBase(), query, limit)
+            } else {
+                throw e
+            }
+        }
+    }
+
+    private suspend fun fetchTracksSearchJson(base: String, query: String, limit: Int): JsonObject {
+        val catalogUrl = tracksEndpoint(base, listOf("catalog", "search", "tracks"), mapOf("q" to query, "limit" to limit.toString()))
         return try {
             getJson(catalogUrl)
         } catch (e: CancellationException) {
             throw e
         } catch (e: Throwable) {
-            val fallbackUrl = tracksEndpoint(baseUrl, listOf("default", "search", "tracks"), mapOf("q" to query, "limit" to limit.toString()))
+            val fallbackUrl = tracksEndpoint(base, listOf("default", "search", "tracks"), mapOf("q" to query, "limit" to limit.toString()))
             getJson(fallbackUrl)
         }
     }
 
-    private suspend fun fetchTracksPlayStream(trackId: String, requestedQuality: String): MonochromeStream {
+    private suspend fun fetchTracksPlayStreamWithDiscovery(trackId: String, requestedQuality: String): MonochromeStream {
+        val currentBase = activeTracksBase()
+        return try {
+            fetchTracksPlayStream(currentBase, trackId, requestedQuality)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Throwable) {
+            if (tracksApiUsesDynamicEndpoints && shouldRefreshEndpoints(e) &&
+                MonochromeEndpoints.refreshFromGitHub(httpClient = requestClient).getOrDefault(false)
+            ) {
+                fetchTracksPlayStream(activeTracksBase(), trackId, requestedQuality)
+            } else {
+                throw e
+            }
+        }
+    }
+
+    private suspend fun fetchTracksPlayStream(base: String, trackId: String, requestedQuality: String): MonochromeStream {
         val q = when (requestedQuality.uppercase(Locale.ROOT)) {
             QUALITY_LOW -> "low"
             QUALITY_HIGH -> "high"
             else -> "lossless"
         }
-        val playUrl = tracksEndpoint(baseUrl, listOf("play", trackId), mapOf("q" to q))
-            .let { url -> attachSessionIfPresent(url) }
+        val playUrl = tracksEndpoint(base, listOf("play", trackId), mapOf("q" to q))
+            .let { url -> attachSessionIfPresent(url, base) }
         val payload = try {
             getJson(playUrl)
         } catch (e: MonochromeAuthRequiredException) {
             MonochromeSession.markNeedsVerification()
             throw MonochromeException("Monochrome verification required — tap Verify Monochrome in Sources", e)
         }
-        return parseTracksPlayResponse(baseUrl, payload, q)
+        return parseTracksPlayResponse(base, payload, q)
     }
 
-    private fun attachSessionIfPresent(url: String): String {
+    private fun shouldRefreshEndpoints(error: Throwable): Boolean {
+        var cur: Throwable? = error
+        while (cur != null) {
+            if (cur is UnknownHostException || cur is SSLException) return true
+            if (cur is MonochromeException && (cur.message == "HTTP 404" || cur.message == "HTTP 410")) return true
+            cur = cur.cause
+        }
+        return false
+    }
+
+    private fun shouldOpenCooldown(error: Throwable): Boolean {
+        // 401 is handled by MonochromeSession.needsVerification; 404 on a single track is a track miss.
+        var cur: Throwable? = error
+        while (cur != null) {
+            if (cur is MonochromeAuthRequiredException) return false
+            cur = cur.cause
+        }
+        if (error is MonochromeException && error.message == "HTTP 404") return false
+        return error is MonochromeUnavailable || error is IOException || error is MonochromeException
+    }
+
+    private fun attachSessionIfPresent(url: String, base: String): String {
         val session = MonochromeSession.currentSession() ?: return url
         val parsed = url.toHttpUrlOrNull() ?: return url
         // Only attach on monochrome.st hosts or the configured base host (e.g. MockWebServer in tests).
-        val baseHost = baseUrl.toHttpUrlOrNull()?.host?.lowercase(Locale.ROOT)
+        val baseHost = base.toHttpUrlOrNull()?.host?.lowercase(Locale.ROOT)
         val urlHost = parsed.host.lowercase(Locale.ROOT)
         if (!MonochromeSession.isProtectedHost(url) && urlHost != baseHost) return url
         return parsed.newBuilder().setQueryParameter("s", session).build().toString()
@@ -242,6 +344,7 @@ class MonochromeClient(
         searches.clear()
         streams.clear()
         lastWorkingInstance = null
+        cooldownUntilMs = 0L
     }
 
     private suspend fun resolveInstances(): List<String> {
@@ -296,7 +399,7 @@ class MonochromeClient(
             .header("User-Agent", USER_AGENT)
             .build()
 
-        httpClient.newCall(request).execute().use { response ->
+        requestClient.newCall(request).execute().use { response ->
             val raw = response.body?.string().orEmpty()
             if (!response.isSuccessful) {
                 if (response.code == 401) {
@@ -324,6 +427,8 @@ class MonochromeClient(
         private const val INSTANCES_TTL_MS = 10 * 60_000L
         private const val SEARCH_TTL_MS = 10 * 60_000L
         private const val STREAM_TTL_MS = 5 * 60_000L
+        private const val CALL_TIMEOUT_SEC = 6L
+        internal const val COOLDOWN_MS = 60_000L
 
         const val QUALITY_HI_RES = "HI_RES_LOSSLESS"
         const val QUALITY_LOSSLESS = "LOSSLESS"
@@ -337,17 +442,14 @@ class MonochromeClient(
             coerceInputValues = true
         }
 
-        fun isMonochromeStBase(raw: String): Boolean {
-            val host = raw.trim().toHttpUrlOrNull()?.host?.lowercase(Locale.ROOT) ?: return false
-            return host == "monochrome.st" || host == "www.monochrome.st" || host == "search-api.monochrome.st"
-        }
+        fun isMonochromeStBase(raw: String): Boolean =
+            MonochromeEndpoints.isKnownMonochromeStHost(raw)
 
         fun normalizeBase(raw: String): String {
             val trimmed = raw.trim()
             val parsed = trimmed.toHttpUrlOrNull() ?: return trimmed.trimEnd('/')
-            val host = parsed.host.lowercase(Locale.ROOT)
-            if (host == "monochrome.st" || host == "www.monochrome.st" || host == "search-api.monochrome.st") {
-                return MonochromeSession.DEFAULT_API_ROOT
+            if (MonochromeEndpoints.isKnownMonochromeStHost(trimmed)) {
+                return MonochromeEndpoints.apiRoot()
             }
             val path = parsed.encodedPath.trimEnd('/')
             val query = parsed.encodedQuery?.let { "?$it" }.orEmpty()

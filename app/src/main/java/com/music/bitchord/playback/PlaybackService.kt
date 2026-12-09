@@ -5738,30 +5738,67 @@ class PlaybackService : MediaLibraryService() {
             // NerdStats cleanup for why the pre-upgrade claim has to be
             // captured here rather than looked up again on revert.
             val previousFormat = NerdStats.declaredFormat(mediaId)
-            swappingMediaId = mediaId
-            swapCutAt = SystemClock.elapsedRealtime()
             val upgradedMetadata = now.item.mediaMetadata.buildUpon()
                 .setExtras(Bundle(now.item.mediaMetadata.extras ?: Bundle()).apply {
                     putBoolean(EXTRA_QUALITY_UPGRADED, true)
                 })
                 .build()
-            player.replaceMediaItem(
-                player.currentMediaItemIndex,
-                now.item.buildUpon()
-                    .setUri(upgradedUri)
-                    .setMediaMetadata(upgradedMetadata)
-                    .withResolvedStreamType(stream.url)
-                    .build(),
-            )
+            val upgradedItem = now.item.buildUpon()
+                .setUri(upgradedUri)
+                .setMediaMetadata(upgradedMetadata)
+                .withResolvedStreamType(stream.url)
+                .build()
             val upgradedSourceName = stream.sourceConfigId?.let { SourceRegistry.config(it)?.displayName }
                 ?: "Upgrade"
-            NerdStats.onSourceStream(mediaId, stream.format, upgradedSourceName)
-            NerdStats.recordSource(mediaId, upgradedSourceName)
-            player.seekTo(player.currentMediaItemIndex, now.position)
-            player.prepare()
+
+            var cutPosition = now.position
+            try {
+                // Micro-fade the outgoing stream before tearing down the decoder so
+                // the cut-and-reprepare doesn't land as an abrupt click at full gain.
+                if (player.isPlaying) {
+                    for (step in 1..UPGRADE_FADE_OUT_STEPS) {
+                        val progress = step.toDouble() / UPGRADE_FADE_OUT_STEPS
+                        player.volume = cos(progress * (PI / 2.0)).toFloat()
+                        delay(UPGRADE_FADE_STEP_MS)
+                        if (player.currentMediaItem?.mediaId != mediaId || crossfade?.isTransitioning() == true) {
+                            QualityUpgrade.shelve(mediaId, stream)
+                            TrackLog.d("BitChord", "upgrade for $mediaId shelved during pre-cut fade")
+                            return@withContext
+                        }
+                    }
+                    cutPosition = player.currentPosition
+                }
+
+                swappingMediaId = mediaId
+                swapCutAt = SystemClock.elapsedRealtime()
+                player.replaceMediaItem(player.currentMediaItemIndex, upgradedItem)
+                NerdStats.onSourceStream(mediaId, stream.format, upgradedSourceName)
+                NerdStats.recordSource(mediaId, upgradedSourceName)
+                player.seekTo(player.currentMediaItemIndex, cutPosition)
+                player.prepare()
+
+                if (player.playWhenReady) {
+                    var waitedMs = 0L
+                    while (player.playbackState != Player.STATE_READY &&
+                        player.currentMediaItem?.mediaId == mediaId &&
+                        waitedMs < UPGRADE_READY_WAIT_MS
+                    ) {
+                        delay(UPGRADE_FADE_STEP_MS)
+                        waitedMs += UPGRADE_FADE_STEP_MS
+                    }
+                    for (step in 1..UPGRADE_FADE_IN_STEPS) {
+                        if (player.currentMediaItem?.mediaId != mediaId) break
+                        val progress = step.toDouble() / UPGRADE_FADE_IN_STEPS
+                        player.volume = sin(progress * (PI / 2.0)).toFloat()
+                        delay(UPGRADE_FADE_STEP_MS)
+                    }
+                }
+            } finally {
+                player.volume = 1f
+            }
             QualityUpgrade.unshelve(mediaId)
-            TrackLog.d("BitChord", "upgraded to ${stream.format.summary} at ${now.position}ms ($upgradedSourceName)")
-            watchUpgrade(mediaId, now.uri, now.position, now.duration, previousFormat)
+            TrackLog.d("BitChord", "upgraded to ${stream.format.summary} at ${cutPosition}ms ($upgradedSourceName)")
+            watchUpgrade(mediaId, now.uri, cutPosition, now.duration, previousFormat)
             if (QualityUpgrade.continueAfterLossySwap(mediaId)) {
                 // The immediate JioSaavn improvement stays audible while a
                 // slower lossless source is checked against its higher-quality
@@ -10791,6 +10828,10 @@ class PlaybackService : MediaLibraryService() {
          * and free here, because the old stream is still playing.
          */
         const val AUDITION_RELEASE_MS = 250L
+        private const val UPGRADE_FADE_STEP_MS = 15L
+        private const val UPGRADE_FADE_OUT_STEPS = 4
+        private const val UPGRADE_FADE_IN_STEPS = 6
+        private const val UPGRADE_READY_WAIT_MS = 300L
 
         /**
          * How long the second look waits for the playing track to report its

@@ -686,7 +686,6 @@ private fun BitChordApp(
     // and the mini player, like every other alert in the app.
     var editingSource by remember { mutableStateOf<SourceConfig?>(null) }
     var choosingSourceQuality by remember { mutableStateOf<SourceConfig?>(null) }
-    var verifyingMonochrome by remember { mutableStateOf(false) }
     var confirmJioSaavn by remember { mutableStateOf(false) }
     var confirmBitPerfect by remember { mutableStateOf<BitPerfectMode?>(null) }
     var confirmFixedVolume by remember { mutableStateOf(false) }
@@ -2989,7 +2988,6 @@ private fun BitChordApp(
         BackHandler(enabled = discordDialog != null) { discordDialog = null }
         BackHandler(enabled = editingSource != null) { editingSource = null }
         BackHandler(enabled = choosingSourceQuality != null) { choosingSourceQuality = null }
-        BackHandler(enabled = verifyingMonochrome) { verifyingMonochrome = false }
         BackHandler(enabled = editingPartyServer) { editingPartyServer = false }
         BackHandler(enabled = editingSignatureApi) { editingSignatureApi = false }
 
@@ -3224,7 +3222,9 @@ private fun BitChordApp(
                                 onEditWebDav = { showWebDavEditor = true },
                                 onEditSmb = { showSmbEditor = true },
                                 onConfirmJioSaavn = { confirmJioSaavn = true },
-                                onVerifyMonochrome = { verifyingMonochrome = true },
+                                onVerifyMonochrome = {
+                                    com.music.bitchord.data.sources.monochrome.MonochromeSession.requestVerification()
+                                },
                             )
                         } else if (pageRoute == AppRoute.Downloads) {
                             DownloadManagerPage(
@@ -6223,13 +6223,7 @@ private fun BitChordApp(
             )
         }
 
-        if (verifyingMonochrome) {
-            com.music.bitchord.ui.components.MonochromeVerifyAlert(
-                hazeState = hazeState,
-                onVerified = { verifyingMonochrome = false },
-                onDismiss = { verifyingMonochrome = false },
-            )
-        }
+        com.music.bitchord.ui.components.MonochromeVerificationHost(hazeState = hazeState)
 
         if (confirmJioSaavn) {
             ConfirmationAlert(

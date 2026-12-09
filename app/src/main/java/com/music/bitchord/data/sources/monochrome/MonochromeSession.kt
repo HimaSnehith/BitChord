@@ -31,10 +31,11 @@ import okhttp3.RequestBody.Companion.toRequestBody
  */
 object MonochromeSession {
 
-    const val CHALLENGE_URL = "https://monochrome.st/challenge"
     const val CHALLENGE_EMBED_ORIGIN = "https://tauri.localhost"
-    const val DEFAULT_API_ROOT = "https://search-api.monochrome.st"
-    const val SESSION_ENDPOINT = "$DEFAULT_API_ROOT/session"
+
+    val CHALLENGE_URL: String get() = MonochromeEndpoints.challengeUrl()
+    val DEFAULT_API_ROOT: String get() = MonochromeEndpoints.apiRoot()
+    val SESSION_ENDPOINT: String get() = MonochromeEndpoints.sessionEndpoint()
 
     private const val KEY_SESSION = "session"
     private const val KEY_EXPIRES = "expires"
@@ -65,6 +66,17 @@ object MonochromeSession {
     private val _needsVerification = MutableStateFlow(false)
     val needsVerification = _needsVerification.asStateFlow()
 
+    private val _verifyRequested = MutableStateFlow(false)
+    val verifyRequested = _verifyRequested.asStateFlow()
+
+    fun requestVerification() {
+        _verifyRequested.value = true
+    }
+
+    fun clearVerificationRequest() {
+        _verifyRequested.value = false
+    }
+
     fun init(context: Context) {
         val store = EncryptedPrefs.open(
             context,
@@ -89,13 +101,13 @@ object MonochromeSession {
 
     fun isProtectedHost(url: String): Boolean {
         val host = url.toHttpUrlOrNull()?.host?.lowercase() ?: return false
-        return host in PROTECTED_HOSTS
+        return host in PROTECTED_HOSTS || MonochromeEndpoints.isKnownMonochromeStHost(url)
     }
 
     fun withSession(url: String): String {
         val token = currentSession() ?: return url
         val parsed = url.toHttpUrlOrNull() ?: return url
-        if (parsed.host.lowercase() !in PROTECTED_HOSTS) return url
+        if (!isProtectedHost(url)) return url
         return parsed.newBuilder()
             .setQueryParameter("s", token)
             .build()

@@ -82,6 +82,22 @@ enum class SourceKind(
     ),
 
     /**
+     * A Monochrome / `hifi-api` server or `instances.json` mirror list.
+     *
+     * Speaks the `hifi-api` JSON endpoints (`/search/`, `/track/`) directly from
+     * the app — 16-bit FLAC via BTS manifests and 24-bit Hi-Res FLAC via
+     * base64-decoded DASH MPD manifests.
+     */
+    MONOCHROME(
+        label = "Monochrome",
+        detail = "A Monochrome / hifi-api endpoint or instances.json list for lossless and Hi-Res FLAC.",
+        labels = listOf("FLAC", "Hi-Res", "Lossless"),
+        needsServer = true,
+        canServeLossless = true,
+        rank = 0,
+    ),
+
+    /**
      * A module index the user pointed at themselves.
      *
      * Legacy, and no longer offered: the sources screen has no way to add one

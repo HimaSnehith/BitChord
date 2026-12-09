@@ -78,6 +78,8 @@ import com.music.bitchord.data.sources.SourceConfig
 import com.music.bitchord.data.sources.SourceHealth
 import com.music.bitchord.data.sources.SourceKind
 import com.music.bitchord.data.sources.SourceRegistry
+import com.music.bitchord.data.sources.monochrome.MonochromeClient
+import com.music.bitchord.data.sources.monochrome.MonochromeSession
 import com.music.bitchord.ui.components.AddonEditorAlert
 import dev.chrisbanes.haze.HazeState
 import kotlinx.coroutines.Dispatchers
@@ -123,6 +125,8 @@ fun SourcesScreen(
     onEditSmb: () -> Unit,
     /** Opens the full-window warning before JioSaavn is opted into. */
     onConfirmJioSaavn: () -> Unit,
+    /** Opens the visible WebView check for `monochrome.st` playback sessions. */
+    onVerifyMonochrome: () -> Unit = {},
     modifier: Modifier = Modifier,
 ) {
     val context = LocalContext.current
@@ -142,6 +146,8 @@ fun SourcesScreen(
     /** Last known reachability per source, filled in as the probes come back. */
     val health = remember { mutableStateMapOf<String, SourceHealth>() }
     val losslessOutput by LosslessOutput.state.collectAsStateWithLifecycle()
+    val monochromeVerified by MonochromeSession.verified.collectAsStateWithLifecycle()
+    val monochromeNeedsVerify by MonochromeSession.needsVerification.collectAsStateWithLifecycle()
 
     // Every source that has a server to reach is probed, so an addon gets a
     // reachability line — which is the only feedback that a URL just pasted in
@@ -149,7 +155,8 @@ fun SourcesScreen(
     // say why. Except an addon waiting on a lossless output: it is not to be
     // contacted at all until one is connected, and connecting one re-runs this.
     val probeKey = configs.filter { it.kind.needsServer }
-        .joinToString { "${it.id}@${it.baseUrl}@${it.checkValidLossless}" } + "@${losslessOutput.capable}"
+        .joinToString { "${it.id}@${it.baseUrl}@${it.checkValidLossless}" } +
+        "@${losslessOutput.capable}@${monochromeVerified}@${monochromeNeedsVerify}"
     LaunchedEffect(probeKey) {
         configs.filter { it.kind.needsServer && it.isComplete && !it.awaitsLosslessOutput }.forEach { config ->
             val source = SourceRegistry.instance(config.id) ?: return@forEach
@@ -289,6 +296,18 @@ fun SourcesScreen(
             if (waiting && losslessOutput.bluetoothCodecUnknown) {
                 RowDivider()
                 BluetoothCodecPermissionRow()
+            }
+
+            val hasMonochromeSt = configs.any {
+                it.kind == SourceKind.MONOCHROME && MonochromeClient.isMonochromeStBase(it.baseUrl)
+            }
+            if (hasMonochromeSt) {
+                RowDivider()
+                MonochromeSessionRow(
+                    verified = monochromeVerified,
+                    needsVerification = monochromeNeedsVerify,
+                    onClick = onVerifyMonochrome,
+                )
             }
 
             RowDivider()
@@ -633,6 +652,56 @@ private fun ReorderableAddons(
  */
 private const val SWAP_THRESHOLD = 0.6f
 
+@Composable
+private fun MonochromeSessionRow(
+    verified: Boolean,
+    needsVerification: Boolean,
+    onClick: () -> Unit,
+) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clickable(onClick = onClick)
+            .heightIn(min = 60.dp)
+            .padding(horizontal = ROW_INSET, vertical = 10.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Spacer(Modifier.width(24.dp))
+        Icon(
+            imageVector = SfIcons.GraphicEq,
+            contentDescription = null,
+            tint = if (needsVerification) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.primary,
+            modifier = Modifier.size(ICON_SIZE),
+        )
+        Spacer(Modifier.width(ICON_GAP))
+        Column(Modifier.weight(1f)) {
+            Text(
+                text = stringResource(
+                    if (verified && !needsVerification) {
+                        R.string.monochrome_session_verified
+                    } else {
+                        R.string.monochrome_session_verify
+                    },
+                ),
+                style = MaterialTheme.typography.bodyLarge,
+                color = if (needsVerification) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.primary,
+            )
+            Text(
+                text = stringResource(
+                    if (needsVerification) {
+                        R.string.monochrome_session_needed
+                    } else {
+                        R.string.monochrome_session_tap_hint
+                    },
+                ),
+                style = MaterialTheme.typography.bodyMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                maxLines = 2,
+            )
+        }
+    }
+}
+
 /**
  * The one row on this screen that adds something rather than describing
  * something.
@@ -805,6 +874,7 @@ private fun SourceRow(
         Icon(
             imageVector = when (config.kind) {
                 SourceKind.ADDON -> SfIcons.Extension
+                SourceKind.MONOCHROME -> SfIcons.GraphicEq
                 SourceKind.CUSTOM_MODULE -> SfIcons.Extension
                 SourceKind.MODULE -> SfIcons.Extension
                 SourceKind.JIOSAAVN -> SfIcons.GraphicEq // or some other icon
@@ -834,7 +904,10 @@ private fun SourceRow(
             // the label's length, so it adds the same height to every addon;
             // the full label is in the list it opens.
             val quality = config.activeQuality
-            if (config.kind == SourceKind.ADDON && config.isComplete && quality != null) {
+            if ((config.kind == SourceKind.ADDON || config.kind == SourceKind.MONOCHROME) &&
+                config.isComplete &&
+                quality != null
+            ) {
                 Row(
                     modifier = Modifier
                         .clickable(
@@ -1099,7 +1172,7 @@ internal fun SourceEditorAlert(
         // address is edited it stops being true and is cleared. Left up, it
         // would report "Connected" over a URL nobody has tried.
         onUrlChange = { baseUrl = it; status = null },
-        urlPlaceholder = "https://my-addon.example.com",
+        urlPlaceholder = "https://monochrome.st",
         status = status,
         statusIsGood = statusIsGood,
         testing = busy,

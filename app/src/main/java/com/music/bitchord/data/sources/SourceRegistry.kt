@@ -14,6 +14,8 @@ import com.music.bitchord.data.sources.addon.AddonException
 import com.music.bitchord.data.sources.addon.AddonQualityOption
 import com.music.bitchord.data.sources.addon.DetectedFormat
 import com.music.bitchord.data.sources.addon.SourceFormats
+import com.music.bitchord.data.sources.monochrome.MonochromeClient
+import com.music.bitchord.data.sources.monochrome.MonochromeSession
 import com.music.bitchord.data.settings.AudioQuality
 import com.music.bitchord.playback.audio.LosslessOutput
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -143,6 +145,7 @@ object SourceRegistry {
     fun init(context: Context) {
         // Same repair and degradation as AuthStore; see EncryptedPrefs.
         prefs = EncryptedPrefs.open(context, "bitchord_sources", "bitchord_sources_plain")
+        MonochromeSession.init(context)
 
         val stored = prefs.getString(KEY_SOURCES, null)?.let(::decodeStored) ?: emptyList()
         val jioOptInMigrationDone = prefs.getBoolean(KEY_JIOSAAVN_OPT_IN_V1, false)
@@ -382,6 +385,9 @@ object SourceRegistry {
         instances.values
             .filterIsInstance<AddonSource>()
             .forEach(AddonSource::clearCompletedTrackCalls)
+        instances.values
+            .filterIsInstance<MonochromeSource>()
+            .forEach(MonochromeSource::clearCompletedTrackCalls)
     }
 
     // ── Editing ─────────────────────────────────────────────────────────
@@ -404,8 +410,11 @@ object SourceRegistry {
      * Normalising here rather than in the editor keeps it true for every caller
      * and not just the one with a text field.
      */
-    private fun SourceConfig.tidied(): SourceConfig =
-        if (kind == SourceKind.ADDON) copy(baseUrl = AddonClient.normalizeBase(baseUrl)) else this
+    private fun SourceConfig.tidied(): SourceConfig = when (kind) {
+        SourceKind.ADDON -> copy(baseUrl = AddonClient.normalizeBase(baseUrl))
+        SourceKind.MONOCHROME -> copy(baseUrl = MonochromeClient.normalizeBase(baseUrl))
+        else -> this
+    }
 
     fun remove(configId: String) {
         val target = config(configId) ?: return
@@ -474,8 +483,12 @@ object SourceRegistry {
         // would be answering a question about the old address with the new one
         // selected.
         previous.values.filterNot { it in instances.values }
-            .filterIsInstance<AddonSource>()
-            .forEach { it.release() }
+            .forEach { old ->
+                when (old) {
+                    is AddonSource -> old.release()
+                    is MonochromeSource -> old.release()
+                }
+            }
         if (persist && ::prefs.isInitialized) {
             prefs.edit()
                 .putString(KEY_SOURCES, json.encodeToString(ListSerializer(SourceConfig.serializer()), next))
@@ -528,6 +541,31 @@ object SourceRegistry {
                     pickedQuality = null,
                 ),
             )
+            is DetectedFormat.Monochrome -> {
+                val options = if (MonochromeClient.isMonochromeStBase(detected.baseUrl)) {
+                    MonochromeSource.MONOCHROME_ST_QUALITY_OPTIONS
+                } else {
+                    MonochromeSource.DEFAULT_QUALITY_OPTIONS
+                }
+                val defaultPick = if (MonochromeClient.isMonochromeStBase(detected.baseUrl)) {
+                    MonochromeClient.QUALITY_LOSSLESS
+                } else {
+                    MonochromeClient.QUALITY_HI_RES
+                }
+                Result.success(
+                    (existing ?: SourceConfig(kind = SourceKind.MONOCHROME)).copy(
+                        kind = SourceKind.MONOCHROME,
+                        baseUrl = detected.baseUrl,
+                        label = existing?.label?.takeIf { it.isNotBlank() } ?: detected.label,
+                        allowDownloads = true,
+                        checkValidLossless = false,
+                        qualityOptions = options,
+                        pickedQuality = existing?.pickedQuality?.takeIf { picked ->
+                            options.any { it.value == picked }
+                        } ?: defaultPick,
+                    ),
+                )
+            }
             is DetectedFormat.Unsupported -> Result.failure(AddonException(detected.reason))
         }
     }
@@ -583,6 +621,7 @@ object SourceRegistry {
 
     private fun build(config: SourceConfig): MusicSource = when (config.kind) {
         SourceKind.ADDON -> AddonSource(config)
+        SourceKind.MONOCHROME -> MonochromeSource(config)
         // Same protocol, same implementation — the kinds differ only in rank.
         SourceKind.CUSTOM_MODULE -> ModuleSource(config)
         SourceKind.MODULE -> ModuleSource(config)

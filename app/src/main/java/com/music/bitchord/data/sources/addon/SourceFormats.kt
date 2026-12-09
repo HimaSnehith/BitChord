@@ -3,6 +3,7 @@ package com.music.bitchord.data.sources.addon
 import com.music.bitchord.BuildConfig
 import com.music.bitchord.data.Http
 import com.music.bitchord.data.TrackLog
+import com.music.bitchord.data.sources.monochrome.MonochromeClient
 import com.music.bitchord.data.sources.readBounded
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -43,6 +44,16 @@ sealed interface DetectedFormat {
      * QuickJS sandbox. See [ModuleIndex][com.music.bitchord.data.sources.module.ModuleIndex].
      */
     data class ModuleIndex(val moduleCount: Int, val url: String) : DetectedFormat
+
+    /**
+     * A Monochrome / `hifi-api` server or `instances.json` mirror list.
+     */
+    data class Monochrome(
+        val baseUrl: String,
+        val label: String,
+        val isInstanceList: Boolean,
+        val instanceCount: Int = 1,
+    ) : DetectedFormat
 
     /** Recognised, and not something this app can play. [reason] is shown to the user. */
     data class Unsupported(val reason: String) : DetectedFormat
@@ -103,6 +114,17 @@ object SourceFormats {
             return@withContext Result.success(DetectedFormat.Unsupported(refusal))
         }
 
+        if (MonochromeClient.isMonochromeStBase(url)) {
+            val normalized = MonochromeClient.normalizeBase(url)
+            return@withContext Result.success(
+                DetectedFormat.Monochrome(
+                    baseUrl = normalized,
+                    label = "Monochrome",
+                    isInstanceList = false,
+                ),
+            )
+        }
+
         val base = AddonClient.normalizeBase(url)
         val isDocument = url.substringBefore('?').endsWith(".json", ignoreCase = true)
         val attempts = if (isDocument) {
@@ -125,8 +147,21 @@ object SourceFormats {
             }
         }
 
-        // Nothing readable was published. Ask the endpoints instead — this is
-        // the pass that lets an addon with no manifest be added at all.
+        // Nothing readable was published. Ask the endpoints instead — probe
+        // Monochrome `hifi-api` (`/search/?s=music`, which strictly requires an
+        // `items` array) before BitChord's manifestless `/search?q=music` so a
+        // `hifi-api` node isn't misclassified as an empty addon.
+        if (MonochromeClient.probe(base).isSuccess) {
+            TrackLog.d(TAG, "identify(${AddonClient.redact(base)}) — hifi-api /search answered")
+            return@withContext Result.success(
+                DetectedFormat.Monochrome(
+                    baseUrl = MonochromeClient.normalizeBase(url),
+                    label = monochromeLabel(url),
+                    isInstanceList = false,
+                ),
+            )
+        }
+
         val probed = AddonClient(base).probeSearch()
         if (probed.isSuccess) {
             TrackLog.d(TAG, "identify(${AddonClient.redact(base)}) — no manifest, but /search answered")
@@ -197,7 +232,27 @@ object SourceFormats {
             return DetectedFormat.Addon(manifest, AddonClient.normalizeBase(url))
         }
 
-        // 3. Recognisably an index of *something*, just not one of ours. Worth
+        // 3. A Monochrome instances.json list (`apis`, `api`, or `streaming`).
+        if (MonochromeClient.looksLikeInstancesJson(obj)) {
+            val count = MonochromeClient.parseInstanceUrls(obj).size
+            return DetectedFormat.Monochrome(
+                baseUrl = MonochromeClient.normalizeBase(url),
+                label = "Monochrome",
+                isInstanceList = true,
+                instanceCount = count,
+            )
+        }
+
+        // 4. A direct hifi-api search JSON payload (if somebody pasted a search URL or root).
+        if (MonochromeClient.looksLikeSearchPayload(obj)) {
+            return DetectedFormat.Monochrome(
+                baseUrl = MonochromeClient.normalizeBase(url),
+                label = monochromeLabel(url),
+                isInstanceList = false,
+            )
+        }
+
+        // 5. Recognisably an index of *something*, just not one of ours. Worth
         //    separating from "no idea": it says the link was the right sort of
         //    thing and this is the wrong app for it, rather than sending
         //    someone hunting for a typo in a URL that is perfectly correct.
@@ -211,6 +266,11 @@ object SourceFormats {
 
         val keys = obj.keys.take(4).joinToString(", ").ifBlank { "nothing" }
         return DetectedFormat.Unsupported("Unrecognised JSON — it holds $keys")
+    }
+
+    private fun monochromeLabel(url: String): String {
+        val host = url.toHttpUrlOrNull()?.host.orEmpty()
+        return if (host.isNotBlank()) "Monochrome ($host)" else "Monochrome"
     }
 
     /**

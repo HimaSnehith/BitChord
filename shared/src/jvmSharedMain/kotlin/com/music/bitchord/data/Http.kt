@@ -2,13 +2,18 @@ package com.music.bitchord.data
 
 import okhttp3.ConnectionPool
 import okhttp3.Dispatcher
+import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
+import okhttp3.Protocol
+import okhttp3.Response
 import okhttp3.ResponseBody
+import okhttp3.ResponseBody.Companion.toResponseBody
 import okio.Buffer
 import okio.BufferedSource
 import okio.ForwardingSource
 import okio.Source
 import okio.buffer
+import java.util.Collections
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicLong
@@ -133,7 +138,72 @@ object Http {
         chain.proceed(request)
     }
 
+    /**
+     * In-memory MPEG-DASH MPD manifests served over a virtual HTTPS host
+     * (`bitchord-local.invalid`) through OkHttp's application interceptor.
+     *
+     * Monochrome / `hifi-api` delivers 24-bit Hi-Res FLAC streams as a
+     * base64-encoded MPD XML string rather than an HTTP URL. Serving them via
+     * an interceptor on [baseClient] keeps Media3 (`OkHttpDataSource`),
+     * `OfflineDash`, and `ManifestFile` working over HTTPS without touching DNS,
+     * TLS, disk, or cleartext network policies.
+     */
+    object LocalManifests {
+        const val HOST = "bitchord-local.invalid"
+        private const val PATH_PREFIX = "/monochrome/"
+        private const val MAX_ENTRIES = 128
+
+        private val entries = Collections.synchronizedMap(
+            object : LinkedHashMap<String, String>(32, 0.75f, true) {
+                override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, String>) =
+                    size > MAX_ENTRIES
+            },
+        )
+
+        fun putDashMpd(key: String, mpdXml: String): String {
+            val safeKey = key.replace(Regex("[^A-Za-z0-9._-]"), "_")
+            val path = "$PATH_PREFIX$safeKey.mpd"
+            entries[path] = mpdXml
+            return "https://$HOST$path"
+        }
+
+        internal fun get(encodedPath: String): String? = entries[encodedPath]
+
+        fun clear() {
+            entries.clear()
+        }
+    }
+
+    private val localManifestInterceptor = okhttp3.Interceptor { chain ->
+        val request = chain.request()
+        if (request.url.host != LocalManifests.HOST) {
+            return@Interceptor chain.proceed(request)
+        }
+        val mpd = LocalManifests.get(request.url.encodedPath)
+        if (mpd == null) {
+            return@Interceptor Response.Builder()
+                .request(request)
+                .protocol(Protocol.HTTP_1_1)
+                .code(404)
+                .message("Not Found")
+                .body(ByteArray(0).toResponseBody("text/plain".toMediaType()))
+                .build()
+        }
+        val bytes = mpd.toByteArray(Charsets.UTF_8)
+        val bodyBytes = if (request.method.equals("HEAD", ignoreCase = true)) ByteArray(0) else bytes
+        Response.Builder()
+            .request(request)
+            .protocol(Protocol.HTTP_1_1)
+            .code(200)
+            .message("OK")
+            .header("Content-Type", "application/dash+xml; charset=utf-8")
+            .header("Content-Length", bytes.size.toString())
+            .body(bodyBytes.toResponseBody("application/dash+xml; charset=utf-8".toMediaType()))
+            .build()
+    }
+
     private val baseClient: OkHttpClient = OkHttpClient.Builder()
+        .addInterceptor(localManifestInterceptor)
         .connectTimeout(20, TimeUnit.SECONDS)
         .readTimeout(30, TimeUnit.SECONDS)
         .retryOnConnectionFailure(true)

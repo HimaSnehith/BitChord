@@ -73,6 +73,24 @@ class SourceFormatsTest {
         assertEquals("https://host/index.json", found.url)
     }
 
+    /** Monochrome's instances.json list (`apis` or `api`/`streaming`). */
+    @Test
+    fun `monochrome instances json is recognised with its document URL`() {
+        val body = """
+            {"instances":[{"url":"monochrome.tf"}],
+             "apis":[{"provider":"Monochrome","url":"https://api.monochrome.tf"},
+                     {"provider":"QQDL","url":"https://wolf.qqdl.site"}]}
+        """.trimIndent()
+
+        val found = SourceFormats.detect(body, "https://host/instances.json")
+
+        assertTrue("expected Monochrome, got $found", found is DetectedFormat.Monochrome)
+        found as DetectedFormat.Monochrome
+        assertTrue(found.isInstanceList)
+        assertEquals(2, found.instanceCount)
+        assertEquals("https://host/instances.json", found.baseUrl)
+    }
+
     // ── Recognised, and refused for a stated reason ───────────────────────
 
     /**

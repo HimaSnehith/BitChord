@@ -673,7 +673,7 @@
     <string name="max_delay_subtitle">Maximum scrobble delay in seconds</string>
     <string name="min_song_duration">Minimum song duration</string>
     <string name="min_song_duration_subtitle">Shorter songs will not scrobble</string>
-    <string name="addon_url_description">Paste the addon’s URL — either its root or its manifest.json. BitChord reads what it can search and stream, then asks it for tracks over plain HTTP.</string>
+    <string name="addon_url_description">Paste https://monochrome.st, a Monochrome hifi-api URL, or a BitChord addon link. BitChord detects it automatically.</string>
     <string name="monthly_listeners">%1$s monthly listeners</string>
     <string name="name">Name</string>
     <string name="no_playlists_yet">No playlists yet. Use the row above to create one.</string>
@@ -1498,4 +1498,11 @@
     <string name="replay_year_summary_minutes">Minutes listened</string>
     <string name="replay_year_mute">Mute the story</string>
     <string name="replay_year_unmute">Unmute the story</string>
+    <string name="monochrome_verify_title">Verify Monochrome</string>
+    <string name="monochrome_verify_description">Complete the check below if prompted to unlock lossless streaming.</string>
+    <string name="monochrome_verify_failed">Verification failed — please try again</string>
+    <string name="monochrome_session_verify">Verify Monochrome session</string>
+    <string name="monochrome_session_verified">Monochrome session active</string>
+    <string name="monochrome_session_needed">Verification required — tap to complete check</string>
+    <string name="monochrome_session_tap_hint">Tap to verify or refresh playback session</string>
 </resources>

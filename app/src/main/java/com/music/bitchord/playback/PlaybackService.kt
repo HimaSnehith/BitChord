@@ -2224,7 +2224,7 @@ class PlaybackService : MediaLibraryService() {
                     }
                 }
             },
-            versionSwapActive = { versionSwapJob?.isActive == true },
+            versionSwapActive = { versionSwapJob?.isActive == true || qualityUpgradeSwapping },
             // Direct Source Stream fetches the next track only in the last
             // seconds before the blend, so the marker waits for its audio:
             // a window shown over a track that may still fall back to YouTube
@@ -2505,6 +2505,7 @@ class PlaybackService : MediaLibraryService() {
                 AppSettings.versionAlignmentInProgress.value = true
             }
             try {
+                while (qualityUpgradeSwapping) delay(16L)
                 val startPosition = activePlayer.currentPosition
                 val alignmentOffsetMs = if (measureAlignment) {
                     prepareVersionAlignment(sourceSong, targetSong, startPosition)
@@ -2871,7 +2872,7 @@ class PlaybackService : MediaLibraryService() {
         audioFormatFor = incoming.currentMediaItem?.mediaId
     }
 
-    private fun adoptPlayerForVersionSwap(outgoing: ExoPlayer, incoming: ExoPlayer) {
+    private fun swapActivePlayer(outgoing: ExoPlayer, incoming: ExoPlayer) {
         setSessionOwner(outgoing, owns = false)
         setSessionOwner(incoming, owns = true)
 
@@ -2890,7 +2891,7 @@ class PlaybackService : MediaLibraryService() {
         adoptFormatOf(incoming)
 
         switchSessionPlayer(incoming, requireNotNull(crossfade))
-        // The version swap installs a new live player; the controller must not
+        // The swap installs a new live player; the controller must not
         // keep listening to the retired one for seeks/errors/end-of-media.
         crossfade?.listenTo(incoming)
 
@@ -2901,7 +2902,10 @@ class PlaybackService : MediaLibraryService() {
 
         swappingMediaId = null
         refreshCustomLayouts()
+    }
 
+    private fun adoptPlayerForVersionSwap(outgoing: ExoPlayer, incoming: ExoPlayer) {
+        swapActivePlayer(outgoing, incoming)
         onTrackBecameCurrent(
             incoming.currentMediaItem,
             previousEnded = false,
@@ -3010,7 +3014,7 @@ class PlaybackService : MediaLibraryService() {
     private fun checkQueueUndoValidity() {
         val edit = queueUndoEdit ?: return
         if (SystemClock.elapsedRealtime() >= edit.expiresAt ||
-            crossfade?.isTransitioning() == true || versionSwapJob?.isActive == true ||
+            crossfade?.isTransitioning() == true || versionSwapJob?.isActive == true || qualityUpgradeSwapping ||
             queueUndoFingerprint() != edit.after
         ) invalidateQueueUndo()
     }
@@ -3022,7 +3026,7 @@ class PlaybackService : MediaLibraryService() {
     private suspend fun settleQueueUndoEdit(): Boolean = withTimeoutOrNull(5_000L) {
         versionSwapJob?.join()
         if (crossfade?.isTransitioning() == true) crossfade?.onSkipRequested()
-        while (crossfade?.isTransitioning() == true || versionSwapJob?.isActive == true) delay(16L)
+        while (crossfade?.isTransitioning() == true || versionSwapJob?.isActive == true || qualityUpgradeSwapping) delay(16L)
         true
     } ?: false
 
@@ -5252,6 +5256,10 @@ class PlaybackService : MediaLibraryService() {
      */
     private var swappingMediaId: String? = null
 
+    /** True while a quality upgrade is preparing or crossfading onto [spare]. */
+    @Volatile
+    private var qualityUpgradeSwapping = false
+
     /**
      * When the audio was last cut for a quality swap, so the analytics listener
      * can say how long it stayed cut. Null except across a swap.
@@ -5751,50 +5759,36 @@ class PlaybackService : MediaLibraryService() {
             val upgradedSourceName = stream.sourceConfigId?.let { SourceRegistry.config(it)?.displayName }
                 ?: "Upgrade"
 
-            var cutPosition = now.position
-            try {
-                // Micro-fade the outgoing stream before tearing down the decoder so
-                // the cut-and-reprepare doesn't land as an abrupt click at full gain.
-                if (player.isPlaying) {
-                    for (step in 1..UPGRADE_FADE_OUT_STEPS) {
-                        val progress = step.toDouble() / UPGRADE_FADE_OUT_STEPS
-                        player.volume = cos(progress * (PI / 2.0)).toFloat()
-                        delay(UPGRADE_FADE_STEP_MS)
-                        if (player.currentMediaItem?.mediaId != mediaId || crossfade?.isTransitioning() == true) {
-                            QualityUpgrade.shelve(mediaId, stream)
-                            TrackLog.d("BitChord", "upgrade for $mediaId shelved during pre-cut fade")
-                            return@withContext
-                        }
-                    }
-                    cutPosition = player.currentPosition
-                }
-
+            val standbyPlayer = spare
+            val canCrossfade = standbyPlayer != null &&
+                (player.isPlaying || player.playbackState == Player.STATE_READY)
+            val outcome = if (canCrossfade && standbyPlayer != null) {
+                crossfadeQualityUpgrade(
+                    activePlayer = player,
+                    standbyPlayer = standbyPlayer,
+                    currentIndex = player.currentMediaItemIndex,
+                    mediaId = mediaId,
+                    upgradedItem = upgradedItem,
+                    stream = stream,
+                    upgradedSourceName = upgradedSourceName,
+                )
+            } else {
+                UpgradeSwapOutcome.FALLBACK_DIRECT
+            }
+            if (outcome == UpgradeSwapOutcome.ABORTED) return@withContext
+            val cutPosition = if (outcome == UpgradeSwapOutcome.FALLBACK_DIRECT) {
+                val activeNow = this@PlaybackService.player ?: return@withContext
+                val fallbackPos = activeNow.currentPosition
                 swappingMediaId = mediaId
                 swapCutAt = SystemClock.elapsedRealtime()
-                player.replaceMediaItem(player.currentMediaItemIndex, upgradedItem)
+                activeNow.replaceMediaItem(activeNow.currentMediaItemIndex, upgradedItem)
                 NerdStats.onSourceStream(mediaId, stream.format, upgradedSourceName)
                 NerdStats.recordSource(mediaId, upgradedSourceName)
-                player.seekTo(player.currentMediaItemIndex, cutPosition)
-                player.prepare()
-
-                if (player.playWhenReady) {
-                    var waitedMs = 0L
-                    while (player.playbackState != Player.STATE_READY &&
-                        player.currentMediaItem?.mediaId == mediaId &&
-                        waitedMs < UPGRADE_READY_WAIT_MS
-                    ) {
-                        delay(UPGRADE_FADE_STEP_MS)
-                        waitedMs += UPGRADE_FADE_STEP_MS
-                    }
-                    for (step in 1..UPGRADE_FADE_IN_STEPS) {
-                        if (player.currentMediaItem?.mediaId != mediaId) break
-                        val progress = step.toDouble() / UPGRADE_FADE_IN_STEPS
-                        player.volume = sin(progress * (PI / 2.0)).toFloat()
-                        delay(UPGRADE_FADE_STEP_MS)
-                    }
-                }
-            } finally {
-                player.volume = 1f
+                activeNow.seekTo(activeNow.currentMediaItemIndex, fallbackPos)
+                activeNow.prepare()
+                fallbackPos
+            } else {
+                this@PlaybackService.player?.currentPosition ?: now.position
             }
             QualityUpgrade.unshelve(mediaId)
             TrackLog.d("BitChord", "upgraded to ${stream.format.summary} at ${cutPosition}ms ($upgradedSourceName)")
@@ -5808,7 +5802,7 @@ class PlaybackService : MediaLibraryService() {
                 val firstPass = upgradeJob
                 scope.launch {
                     firstPass?.join()
-                    lookForBetterCopy(player)
+                    this@PlaybackService.player?.let { lookForBetterCopy(it) }
                 }
             }
             // The opening again, this time sized for Automix rather than for
@@ -5840,6 +5834,180 @@ class PlaybackService : MediaLibraryService() {
                 }
             }
         }
+    }
+
+    private enum class UpgradeSwapOutcome { ADOPTED, FALLBACK_DIRECT, ABORTED }
+
+    /**
+     * Prepares the upgraded stream on [standbyPlayer] while [activePlayer] keeps
+     * playing uninterrupted, aligns both streams, and equal-power crossfades
+     * into [standbyPlayer] so there is no silence gap or hard cut.
+     */
+    private suspend fun crossfadeQualityUpgrade(
+        activePlayer: ExoPlayer,
+        standbyPlayer: ExoPlayer,
+        currentIndex: Int,
+        mediaId: String,
+        upgradedItem: MediaItem,
+        stream: SourceStream,
+        upgradedSourceName: String,
+    ): UpgradeSwapOutcome {
+        if (currentIndex !in 0 until activePlayer.mediaItemCount) return UpgradeSwapOutcome.FALLBACK_DIRECT
+        val newItems = (0 until activePlayer.mediaItemCount).map { i ->
+            if (i == currentIndex) upgradedItem else activePlayer.getMediaItemAt(i)
+        }
+        val wasPlaying = activePlayer.playWhenReady
+        val startPos = activePlayer.currentPosition
+        var adopted = false
+        qualityUpgradeSwapping = true
+        try {
+            standbyPlayer.stop()
+            standbyPlayer.clearMediaItems()
+            standbyPlayer.skipSilenceEnabled = activePlayer.skipSilenceEnabled
+            standbyPlayer.repeatMode = activePlayer.repeatMode
+            standbyPlayer.shuffleModeEnabled = false
+            standbyPlayer.setPlaybackSpeed(activePlayer.playbackParameters.speed)
+            standbyPlayer.volume = 0f
+            standbyPlayer.setMediaItems(newItems, currentIndex, startPos)
+            spareLoudness().track(mediaId, nextMediaIdOf(standbyPlayer))
+            standbyPlayer.playWhenReady = false
+            standbyPlayer.prepare()
+
+            fun shouldAbort(): Boolean =
+                player !== activePlayer ||
+                    activePlayer.currentMediaItemIndex != currentIndex ||
+                    activePlayer.currentMediaItem?.mediaId != mediaId ||
+                    crossfade?.isTransitioning() == true ||
+                    versionSwapJob?.isActive == true
+
+            val prepareTimeoutAt = SystemClock.elapsedRealtime() + UPGRADE_STANDBY_PREPARE_MS
+            var isReady = false
+            while (SystemClock.elapsedRealtime() < prepareTimeoutAt) {
+                if (shouldAbort()) {
+                    QualityUpgrade.shelve(mediaId, stream)
+                    TrackLog.d("BitChord", "upgrade for $mediaId shelved during standby prepare")
+                    return UpgradeSwapOutcome.ABORTED
+                }
+                if (standbyPlayer.playbackState == Player.STATE_READY) {
+                    isReady = true
+                    break
+                }
+                if (standbyPlayer.playbackState == Player.STATE_IDLE && standbyPlayer.playerError != null) {
+                    break
+                }
+                delay(UPGRADE_CROSSFADE_STEP_MS)
+            }
+            if (!isReady) {
+                TrackLog.w("BitChord", "upgrade standby player failed to prepare for $mediaId, falling back", about = mediaId)
+                return UpgradeSwapOutcome.FALLBACK_DIRECT
+            }
+
+            standbyPlayer.seekTo(currentIndex, activePlayer.currentPosition)
+            val willPlay = wasPlaying && activePlayer.playWhenReady
+            if (willPlay) {
+                standbyPlayer.play()
+                val runningTimeout = SystemClock.elapsedRealtime() + 500L
+                while (!standbyPlayer.isPlaying && SystemClock.elapsedRealtime() < runningTimeout) {
+                    if (shouldAbort()) {
+                        QualityUpgrade.shelve(mediaId, stream)
+                        return UpgradeSwapOutcome.ABORTED
+                    }
+                    delay(10L)
+                }
+                if (standbyPlayer.isPlaying) {
+                    standbyPlayer.seekTo(currentIndex, activePlayer.currentPosition)
+                    val resyncTimeout = SystemClock.elapsedRealtime() + 300L
+                    while (standbyPlayer.playbackState != Player.STATE_READY &&
+                        SystemClock.elapsedRealtime() < resyncTimeout
+                    ) {
+                        if (shouldAbort()) {
+                            QualityUpgrade.shelve(mediaId, stream)
+                            return UpgradeSwapOutcome.ABORTED
+                        }
+                        delay(10L)
+                    }
+                }
+            } else {
+                val seekTimeout = SystemClock.elapsedRealtime() + 400L
+                while (standbyPlayer.playbackState != Player.STATE_READY &&
+                    SystemClock.elapsedRealtime() < seekTimeout
+                ) {
+                    if (shouldAbort()) {
+                        QualityUpgrade.shelve(mediaId, stream)
+                        return UpgradeSwapOutcome.ABORTED
+                    }
+                    delay(10L)
+                }
+            }
+
+            if (willPlay) {
+                val fadeStart = SystemClock.elapsedRealtime()
+                while (true) {
+                    if (shouldAbort()) {
+                        QualityUpgrade.shelve(mediaId, stream)
+                        TrackLog.d("BitChord", "upgrade for $mediaId shelved during crossfade")
+                        return UpgradeSwapOutcome.ABORTED
+                    }
+                    if (standbyPlayer.playWhenReady != activePlayer.playWhenReady) {
+                        standbyPlayer.playWhenReady = activePlayer.playWhenReady
+                    }
+                    val elapsed = SystemClock.elapsedRealtime() - fadeStart
+                    val progress = (elapsed.toFloat() / UPGRADE_CROSSFADE_MS).coerceIn(0f, 1f)
+                    val inGain = sin(progress * (PI / 2.0)).toFloat()
+                    val outGain = cos(progress * (PI / 2.0)).toFloat()
+                    standbyPlayer.volume = inGain
+                    activePlayer.volume = outGain
+                    val swapTrim = 1f / sqrt((inGain + outGain).coerceAtLeast(1f))
+                    loudnessA.setBlendTrim(swapTrim)
+                    loudnessB.setBlendTrim(swapTrim)
+                    if (progress >= 1f) break
+                    delay(UPGRADE_CROSSFADE_STEP_MS)
+                }
+            }
+
+            if (shouldAbort()) {
+                QualityUpgrade.shelve(mediaId, stream)
+                return UpgradeSwapOutcome.ABORTED
+            }
+            adoptPlayerForQualityUpgrade(
+                outgoing = activePlayer,
+                incoming = standbyPlayer,
+                mediaId = mediaId,
+                stream = stream,
+                upgradedSourceName = upgradedSourceName,
+            )
+            adopted = true
+            return UpgradeSwapOutcome.ADOPTED
+        } finally {
+            loudnessA.setBlendTrim(1f)
+            loudnessB.setBlendTrim(1f)
+            if (!adopted) {
+                standbyPlayer.stop()
+                standbyPlayer.clearMediaItems()
+                standbyPlayer.volume = 1f
+                activePlayer.volume = 1f
+            }
+            qualityUpgradeSwapping = false
+        }
+    }
+
+    private fun adoptPlayerForQualityUpgrade(
+        outgoing: ExoPlayer,
+        incoming: ExoPlayer,
+        mediaId: String,
+        stream: SourceStream,
+        upgradedSourceName: String,
+    ) {
+        NerdStats.onSourceStream(mediaId, stream.format, upgradedSourceName)
+        NerdStats.recordSource(mediaId, upgradedSourceName)
+        swapActivePlayer(outgoing, incoming)
+        val decoded = incoming.audioFormat
+        currentAudioInputFormat = decoded
+        activeTrackIsDolbyAtmos = decoded?.sampleMimeType?.let(NerdStats::isDolbyAtmosMime)
+            ?: stream.format.isDolbyAtmos
+        applySpatialAudioEnabled()
+        publishNerdStats()
+        applyOutputRoute()
     }
 
     /** Main thread. Null unless [mediaId] is still current and has another upgrade slot. */
@@ -7246,7 +7414,7 @@ class PlaybackService : MediaLibraryService() {
      */
     private fun convertVideosAround(exoPlayer: ExoPlayer) {
         if (!MusicOnlyPlayback.isActive()) return
-        if (crossfade?.isTransitioning() == true || versionSwapJob?.isActive == true) return
+        if (crossfade?.isTransitioning() == true || versionSwapJob?.isActive == true || qualityUpgradeSwapping) return
         val rows = listOf(exoPlayer.currentMediaItemIndex, exoPlayer.nextMediaItemIndex)
             .filter { it in 0 until exoPlayer.mediaItemCount }
             .distinct()
@@ -10828,10 +10996,9 @@ class PlaybackService : MediaLibraryService() {
          * and free here, because the old stream is still playing.
          */
         const val AUDITION_RELEASE_MS = 250L
-        private const val UPGRADE_FADE_STEP_MS = 15L
-        private const val UPGRADE_FADE_OUT_STEPS = 4
-        private const val UPGRADE_FADE_IN_STEPS = 6
-        private const val UPGRADE_READY_WAIT_MS = 300L
+        private const val UPGRADE_STANDBY_PREPARE_MS = 5_000L
+        private const val UPGRADE_CROSSFADE_MS = 400L
+        private const val UPGRADE_CROSSFADE_STEP_MS = 16L
 
         /**
          * How long the second look waits for the playing track to report its

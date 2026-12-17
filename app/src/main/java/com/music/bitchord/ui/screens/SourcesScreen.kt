@@ -49,6 +49,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
@@ -58,12 +59,14 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.zIndex
@@ -81,10 +84,12 @@ import com.music.bitchord.data.sources.SourceHealth
 import com.music.bitchord.data.sources.SourceKind
 import com.music.bitchord.data.sources.SourceRegistry
 import com.music.bitchord.data.sources.monochrome.MonochromeClient
+import com.music.bitchord.data.sources.monochrome.MonochromeEndpoints
 import com.music.bitchord.data.sources.monochrome.MonochromeSession
 import com.music.bitchord.ui.components.AddonEditorAlert
 import dev.chrisbanes.haze.HazeState
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlin.math.roundToInt
@@ -152,6 +157,7 @@ fun SourcesScreen(
     val losslessOutput by LosslessOutput.state.collectAsStateWithLifecycle()
     val monochromeVerified by MonochromeSession.verified.collectAsStateWithLifecycle()
     val monochromeNeedsVerify by MonochromeSession.needsVerification.collectAsStateWithLifecycle()
+    val monochromeExpiresAt by MonochromeSession.expiresAt.collectAsStateWithLifecycle()
 
     // Every source that has a server to reach is probed, so an addon gets a
     // reachability line — which is the only feedback that a URL just pasted in
@@ -319,11 +325,21 @@ fun SourcesScreen(
                 it.kind == SourceKind.MONOCHROME && MonochromeClient.isMonochromeStBase(it.baseUrl)
             }
             if (hasMonochromeSt) {
+                var nowSec by remember { mutableLongStateOf(System.currentTimeMillis() / 1000L) }
+                LaunchedEffect(monochromeVerified, monochromeExpiresAt, monochromeNeedsVerify) {
+                    while (true) {
+                        nowSec = System.currentTimeMillis() / 1000L
+                        delay(30_000L)
+                    }
+                }
                 RowDivider()
                 MonochromeSessionRow(
-                    verified = monochromeVerified,
-                    needsVerification = monochromeNeedsVerify,
+                    status = MonochromeSession.status(nowSec),
+                    remainingSeconds = MonochromeSession.remainingSeconds(nowSec),
+                    hasStoredSession = monochromeVerified || monochromeExpiresAt > 0L,
+                    endpointHost = MonochromeEndpoints.activeHost(),
                     onClick = onVerifyMonochrome,
+                    onClear = { MonochromeSession.clear() },
                 )
             }
 
@@ -671,10 +687,32 @@ private const val SWAP_THRESHOLD = 0.6f
 
 @Composable
 private fun MonochromeSessionRow(
-    verified: Boolean,
-    needsVerification: Boolean,
+    status: MonochromeSession.Status,
+    remainingSeconds: Long,
+    hasStoredSession: Boolean,
+    endpointHost: String,
     onClick: () -> Unit,
+    onClear: () -> Unit,
 ) {
+    val accentColor = when (status) {
+        MonochromeSession.Status.ACTIVE -> MaterialTheme.colorScheme.primary
+        MonochromeSession.Status.EXPIRING_SOON -> Color(0xFFE5A00D)
+        MonochromeSession.Status.NEEDED -> MaterialTheme.colorScheme.error
+    }
+    val remainingText = remember(remainingSeconds) { formatTokenRemaining(remainingSeconds) }
+    val headline = when (status) {
+        MonochromeSession.Status.ACTIVE -> stringResource(R.string.monochrome_session_verified)
+        MonochromeSession.Status.EXPIRING_SOON -> stringResource(R.string.monochrome_session_expiring)
+        MonochromeSession.Status.NEEDED -> stringResource(R.string.monochrome_session_verify)
+    }
+    val detail = when {
+        status == MonochromeSession.Status.ACTIVE && remainingText != null ->
+            stringResource(R.string.monochrome_session_active_detail, remainingText, endpointHost)
+        status == MonochromeSession.Status.EXPIRING_SOON && remainingText != null ->
+            stringResource(R.string.monochrome_session_expiring_detail, remainingText, endpointHost)
+        else -> stringResource(R.string.monochrome_session_needed_detail, endpointHost)
+    }
+
     Row(
         modifier = Modifier
             .fillMaxWidth()
@@ -687,35 +725,45 @@ private fun MonochromeSessionRow(
         Icon(
             imageVector = SfIcons.GraphicEq,
             contentDescription = null,
-            tint = if (needsVerification) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.primary,
+            tint = accentColor,
             modifier = Modifier.size(ICON_SIZE),
         )
         Spacer(Modifier.width(ICON_GAP))
         Column(Modifier.weight(1f)) {
             Text(
-                text = stringResource(
-                    if (verified && !needsVerification) {
-                        R.string.monochrome_session_verified
-                    } else {
-                        R.string.monochrome_session_verify
-                    },
-                ),
+                text = headline,
                 style = MaterialTheme.typography.bodyLarge,
-                color = if (needsVerification) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.primary,
+                color = accentColor,
             )
             Text(
-                text = stringResource(
-                    if (needsVerification) {
-                        R.string.monochrome_session_needed
-                    } else {
-                        R.string.monochrome_session_tap_hint
-                    },
-                ),
+                text = detail,
                 style = MaterialTheme.typography.bodyMedium,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                 maxLines = 2,
             )
         }
+        if (hasStoredSession) {
+            Text(
+                text = stringResource(R.string.monochrome_session_clear),
+                style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Medium),
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier
+                    .clickable(onClick = onClear)
+                    .padding(horizontal = 8.dp, vertical = 6.dp),
+            )
+        }
+    }
+}
+
+private fun formatTokenRemaining(seconds: Long): String? {
+    if (seconds <= 0L) return null
+    val totalMinutes = (seconds / 60L).coerceAtLeast(1L)
+    val hours = totalMinutes / 60L
+    val mins = totalMinutes % 60L
+    return when {
+        hours > 0L && mins > 0L -> "${hours}h ${mins}m"
+        hours > 0L -> "${hours}h"
+        else -> "${mins}m"
     }
 }
 

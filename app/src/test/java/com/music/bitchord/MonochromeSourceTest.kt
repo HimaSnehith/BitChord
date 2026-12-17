@@ -617,4 +617,35 @@ class MonochromeSourceTest {
         assertEquals(SourceRegistry.trackKey("mono-st", "154014286732070912"), songs.first().videoId)
         assertTrue("expected fast return despite slow catalog, took ${elapsedMs}ms", elapsedMs < 3_000L)
     }
+
+    @Test
+    fun `session status distinguishes active, expiring soon, and needed states`() {
+        MonochromeSession.clear()
+        assertEquals(MonochromeSession.Status.NEEDED, MonochromeSession.status(nowSec = 10_000L))
+        assertEquals(0L, MonochromeSession.remainingSeconds(nowSec = 10_000L))
+
+        val expiresAt = 10_000L + MonochromeSession.RENEW_MARGIN_SECS + 1_200L
+        MonochromeSession.save("tok-123", expiresAt)
+        assertEquals(MonochromeSession.Status.ACTIVE, MonochromeSession.status(nowSec = 10_000L))
+        assertEquals(MonochromeSession.RENEW_MARGIN_SECS + 1_200L, MonochromeSession.remainingSeconds(nowSec = 10_000L))
+
+        val insideRenewWindow = expiresAt - 600L
+        assertEquals(MonochromeSession.Status.EXPIRING_SOON, MonochromeSession.status(nowSec = insideRenewWindow))
+        assertEquals(600L, MonochromeSession.remainingSeconds(nowSec = insideRenewWindow))
+
+        assertEquals(MonochromeSession.Status.NEEDED, MonochromeSession.status(nowSec = expiresAt + 1L))
+    }
+
+    @Test
+    fun `sourcesForInit migrates legacy monochrome st url to active apiRoot`() {
+        val legacy = SourceConfig(
+            id = "mono-legacy",
+            kind = SourceKind.MONOCHROME,
+            label = "Monochrome",
+            baseUrl = "https://search-api.monochrome.st",
+        )
+        val migrated = SourceRegistry.sourcesForInit(listOf(legacy), forceJioSaavnOff = true)
+            .first { it.id == "mono-legacy" }
+        assertEquals(MonochromeEndpoints.DEFAULT_API_ROOT, migrated.baseUrl)
+    }
 }

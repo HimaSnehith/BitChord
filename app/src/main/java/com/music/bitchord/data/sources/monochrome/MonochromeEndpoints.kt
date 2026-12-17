@@ -27,6 +27,7 @@ import java.util.Locale
 object MonochromeEndpoints {
 
     const val DEFAULT_API_ROOT = "https://apiv2.monochrome.st"
+    const val FALLBACK_API_ROOT = "https://apiv2n2.monochrome.st"
     const val DEFAULT_CHALLENGE_ORIGIN = "https://monochrome.st"
     const val DEFAULT_SESSION_ENDPOINT = "$DEFAULT_API_ROOT/session"
     private const val LEGACY_SEARCH_API_ROOT = "https://search-api.monochrome.st"
@@ -86,6 +87,9 @@ object MonochromeEndpoints {
     }
 
     fun apiRoot(): String = cachedApiRoot
+    fun activeHost(): String = cachedApiRoot.toHttpUrlOrNull()?.host ?: "apiv2.monochrome.st"
+    fun fallbackApiRoots(): List<String> =
+        listOf(cachedApiRoot, DEFAULT_API_ROOT, FALLBACK_API_ROOT).distinct()
     fun challengeOrigin(): String = cachedChallengeOrigin
     fun challengeUrl(): String = "${cachedChallengeOrigin}/challenge"
     fun sessionEndpoint(): String = cachedSessionEndpoint

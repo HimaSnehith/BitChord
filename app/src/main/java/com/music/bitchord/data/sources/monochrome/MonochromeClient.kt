@@ -263,22 +263,8 @@ class MonochromeClient(
         }
     }
 
-    private suspend fun fetchTracksSearchTracksWithDiscovery(query: String, limit: Int): List<MonochromeTrack> {
-        val currentBase = activeTracksBase()
-        return try {
-            fetchTracksSearchTracks(currentBase, query, limit)
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: Throwable) {
-            if (tracksApiUsesDynamicEndpoints && shouldRefreshEndpoints(e) &&
-                MonochromeEndpoints.refreshFromGitHub(httpClient = requestClient).getOrDefault(false)
-            ) {
-                fetchTracksSearchTracks(activeTracksBase(), query, limit)
-            } else {
-                throw e
-            }
-        }
-    }
+    private suspend fun fetchTracksSearchTracksWithDiscovery(query: String, limit: Int): List<MonochromeTrack> =
+        withTracksDiscoveryRetry { base -> fetchTracksSearchTracks(base, query, limit) }
 
     /**
      * Queries both `/default/search/tracks` (native numeric catalog IDs) and
@@ -334,22 +320,8 @@ class MonochromeClient(
             mergeSearchTracks(defaultTracks, catalogTracks)
         }
 
-    private suspend fun fetchTracksSearchJsonWithDiscovery(query: String, limit: Int): JsonObject {
-        val currentBase = activeTracksBase()
-        return try {
-            fetchTracksSearchJson(currentBase, query, limit)
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: Throwable) {
-            if (tracksApiUsesDynamicEndpoints && shouldRefreshEndpoints(e) &&
-                MonochromeEndpoints.refreshFromGitHub(httpClient = requestClient).getOrDefault(false)
-            ) {
-                fetchTracksSearchJson(activeTracksBase(), query, limit)
-            } else {
-                throw e
-            }
-        }
-    }
+    private suspend fun fetchTracksSearchJsonWithDiscovery(query: String, limit: Int): JsonObject =
+        withTracksDiscoveryRetry { base -> fetchTracksSearchJson(base, query, limit) }
 
     private suspend fun fetchTracksSearchJson(base: String, query: String, limit: Int): JsonObject {
         val catalogUrl = tracksEndpoint(base, listOf("catalog", "search", "tracks"), mapOf("q" to query, "limit" to limit.toString()))
@@ -363,21 +335,53 @@ class MonochromeClient(
         }
     }
 
-    private suspend fun fetchTracksPlayStreamWithDiscovery(trackId: String, requestedQuality: String): MonochromeStream {
+    private suspend fun fetchTracksPlayStreamWithDiscovery(trackId: String, requestedQuality: String): MonochromeStream =
+        withTracksDiscoveryRetry { base -> fetchTracksPlayStream(base, trackId, requestedQuality) }
+
+    private suspend fun <T> withTracksDiscoveryRetry(call: suspend (String) -> T): T {
         val currentBase = activeTracksBase()
-        return try {
-            fetchTracksPlayStream(currentBase, trackId, requestedQuality)
+        val firstError = try {
+            return call(currentBase)
         } catch (e: CancellationException) {
             throw e
         } catch (e: Throwable) {
-            if (tracksApiUsesDynamicEndpoints && shouldRefreshEndpoints(e) &&
-                MonochromeEndpoints.refreshFromGitHub(httpClient = requestClient).getOrDefault(false)
-            ) {
-                fetchTracksPlayStream(activeTracksBase(), trackId, requestedQuality)
-            } else {
-                throw e
+            e
+        }
+
+        if (!tracksApiUsesDynamicEndpoints) throw firstError
+
+        if (shouldFailoverTracksNode(firstError)) {
+            for (fallback in MonochromeEndpoints.fallbackApiRoots()) {
+                if (fallback == currentBase) continue
+                try {
+                    return call(fallback)
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (_: Throwable) {
+                    // Try remaining nodes or GitHub endpoint refresh below.
+                }
             }
         }
+
+        if (shouldRefreshEndpoints(firstError) &&
+            MonochromeEndpoints.refreshFromGitHub(httpClient = requestClient).getOrDefault(false)
+        ) {
+            val refreshed = activeTracksBase()
+            if (refreshed != currentBase) {
+                return call(refreshed)
+            }
+        }
+        throw firstError
+    }
+
+    private fun shouldFailoverTracksNode(error: Throwable): Boolean {
+        var cur: Throwable? = error
+        while (cur != null) {
+            if (cur is MonochromeAuthRequiredException) return false
+            cur = cur.cause
+        }
+        if (error is MonochromeException && error.message == "HTTP 404") return false
+        return error is MonochromeUnavailable || error is IOException
     }
 
     private suspend fun fetchTracksPlayStream(base: String, trackId: String, requestedQuality: String): MonochromeStream {

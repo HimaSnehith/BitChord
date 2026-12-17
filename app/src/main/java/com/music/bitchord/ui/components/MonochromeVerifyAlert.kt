@@ -2,21 +2,30 @@ package com.music.bitchord.ui.components
 
 import android.annotation.SuppressLint
 import android.graphics.Color
+import android.net.Uri
 import android.webkit.JavascriptInterface
+import android.webkit.WebResourceError
 import android.webkit.WebResourceRequest
+import android.webkit.WebResourceResponse
+import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
 import androidx.activity.compose.BackHandler
+import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -38,6 +47,7 @@ import com.music.bitchord.data.sources.monochrome.MonochromeClient
 import com.music.bitchord.data.sources.monochrome.MonochromeEndpoints
 import com.music.bitchord.data.sources.monochrome.MonochromeSession
 import dev.chrisbanes.haze.HazeState
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
 /**
@@ -101,8 +111,26 @@ fun MonochromeVerifyAlert(
     val scope = rememberCoroutineScope()
     var status by remember { mutableStateOf<String?>(null) }
     var statusIsError by remember { mutableStateOf(false) }
+    var loading by remember { mutableStateOf(true) }
     var exchanging by remember { mutableStateOf(false) }
+    var retryNonce by remember { mutableIntStateOf(0) }
     var webViewRef by remember { mutableStateOf<WebView?>(null) }
+
+    val loadingMsg = stringResource(R.string.monochrome_verify_loading)
+    val interactiveMsg = stringResource(R.string.monochrome_verify_interactive)
+    val exchangingMsg = stringResource(R.string.monochrome_verify_exchanging)
+    val failedMsg = stringResource(R.string.monochrome_verify_failed)
+
+    LaunchedEffect(retryNonce) {
+        if (loading && !statusIsError && !exchanging) {
+            delay(CHALLENGE_TIMEOUT_MS)
+            if (loading && !exchanging && !statusIsError) {
+                loading = false
+                statusIsError = true
+                status = failedMsg
+            }
+        }
+    }
 
     DisposableEffect(Unit) {
         onDispose {
@@ -115,10 +143,26 @@ fun MonochromeVerifyAlert(
         }
     }
 
+    fun loadChallenge(webView: WebView) {
+        loading = true
+        statusIsError = false
+        status = loadingMsg
+        webView.loadDataWithBaseURL(
+            MonochromeSession.CHALLENGE_EMBED_ORIGIN,
+            challengeWrapperHtml(
+                challengeUrl = MonochromeEndpoints.challengeUrl(),
+                challengeOrigin = MonochromeEndpoints.challengeOrigin(),
+            ),
+            "text/html",
+            "utf-8",
+            null,
+        )
+    }
+
     AlertScaffold(
         hazeState = hazeState,
         onDismiss = { if (!exchanging) onDismiss() },
-        width = 332.dp,
+        width = 336.dp,
     ) {
         Column(
             modifier = Modifier
@@ -132,29 +176,80 @@ fun MonochromeVerifyAlert(
                 color = MaterialTheme.colorScheme.onSurface,
                 textAlign = TextAlign.Center,
             )
-            Text(
-                text = status ?: stringResource(R.string.monochrome_verify_description),
-                modifier = Modifier.padding(top = 4.dp, bottom = 12.dp),
-                style = MaterialTheme.typography.bodyMedium.copy(fontSize = 13.sp, lineHeight = 17.sp),
-                color = if (statusIsError) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurface,
-                textAlign = TextAlign.Center,
-            )
+            Row(
+                modifier = Modifier.padding(top = 6.dp, bottom = 12.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                if ((loading || exchanging) && !statusIsError) {
+                    CircularProgressIndicator(
+                        modifier = Modifier.size(14.dp),
+                        strokeWidth = 2.dp,
+                        color = MaterialTheme.colorScheme.primary,
+                    )
+                }
+                Text(
+                    text = status ?: stringResource(R.string.monochrome_verify_description),
+                    style = MaterialTheme.typography.bodyMedium.copy(fontSize = 13.sp, lineHeight = 17.sp),
+                    color = if (statusIsError) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurface,
+                    textAlign = TextAlign.Center,
+                )
+            }
 
             AndroidView(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .height(92.dp),
+                    .height(108.dp),
                 factory = { context ->
                     WebView(context).apply {
                         setBackgroundColor(Color.TRANSPARENT)
                         settings.javaScriptEnabled = true
                         settings.domStorageEnabled = true
                         settings.javaScriptCanOpenWindowsAutomatically = false
+                        settings.setSupportMultipleWindows(false)
+                        settings.cacheMode = WebSettings.LOAD_NO_CACHE
                         webViewClient = object : WebViewClient() {
                             override fun shouldOverrideUrlLoading(
                                 view: WebView?,
                                 request: WebResourceRequest?,
-                            ): Boolean = false
+                            ): Boolean {
+                                val target = request?.url ?: return true
+                                // Keep the dialog pinned to the challenge wrapper; never let links
+                                // or redirects open the full monochrome.st web app inside this box.
+                                return !isAllowedChallengeNavigation(
+                                    uri = target,
+                                    isMainFrame = request.isForMainFrame,
+                                    challengeOrigin = MonochromeEndpoints.challengeOrigin(),
+                                )
+                            }
+
+                            override fun onReceivedError(
+                                view: WebView?,
+                                request: WebResourceRequest?,
+                                error: WebResourceError?,
+                            ) {
+                                if (request == null || request.isForMainFrame ||
+                                    request.url?.toString()?.startsWith(MonochromeEndpoints.challengeUrl()) == true
+                                ) {
+                                    loading = false
+                                    statusIsError = true
+                                    status = error?.description?.toString()?.takeIf { it.isNotBlank() } ?: failedMsg
+                                }
+                            }
+
+                            override fun onReceivedHttpError(
+                                view: WebView?,
+                                request: WebResourceRequest?,
+                                errorResponse: WebResourceResponse?,
+                            ) {
+                                if (request?.url?.toString()?.startsWith(MonochromeEndpoints.challengeUrl()) == true &&
+                                    (errorResponse?.statusCode ?: 200) >= 400
+                                ) {
+                                    loading = false
+                                    statusIsError = true
+                                    status = failedMsg
+                                }
+                            }
                         }
                         addJavascriptInterface(
                             object {
@@ -163,18 +258,26 @@ fun MonochromeVerifyAlert(
                                     post {
                                         when (state) {
                                             "interactive" -> {
+                                                loading = false
                                                 statusIsError = false
-                                                status = null
+                                                status = interactiveMsg
+                                            }
+                                            "idle" -> {
+                                                if (!exchanging && !statusIsError) {
+                                                    status = loadingMsg
+                                                }
                                             }
                                             "error" -> {
+                                                loading = false
                                                 statusIsError = true
-                                                status = context.getString(R.string.monochrome_verify_failed)
+                                                status = failedMsg
                                             }
                                             "done" -> {
                                                 if (token.isNotBlank() && !exchanging) {
+                                                    loading = false
                                                     exchanging = true
                                                     statusIsError = false
-                                                    status = context.getString(R.string.checking)
+                                                    status = exchangingMsg
                                                     scope.launch {
                                                         val res = MonochromeSession.exchangeTurnstileToken(token)
                                                         exchanging = false
@@ -183,8 +286,7 @@ fun MonochromeVerifyAlert(
                                                             onVerified()
                                                         }.onFailure { err ->
                                                             statusIsError = true
-                                                            status = err.message
-                                                                ?: context.getString(R.string.monochrome_verify_failed)
+                                                            status = err.message ?: failedMsg
                                                         }
                                                     }
                                                 }
@@ -195,17 +297,21 @@ fun MonochromeVerifyAlert(
                             },
                             "MonochromeBridge",
                         )
-                        loadDataWithBaseURL(
-                            MonochromeSession.CHALLENGE_EMBED_ORIGIN,
-                            challengeWrapperHtml(
-                                challengeUrl = MonochromeEndpoints.challengeUrl(),
-                                challengeOrigin = MonochromeEndpoints.challengeOrigin(),
-                            ),
-                            "text/html",
-                            "utf-8",
-                            null,
-                        )
                         webViewRef = this
+                        loadChallenge(this)
+                    }
+                },
+            )
+        }
+        if (statusIsError && !exchanging) {
+            AlertRule()
+            AlertAction(
+                label = stringResource(R.string.monochrome_verify_retry),
+                emphasised = true,
+                onClick = {
+                    webViewRef?.let {
+                        retryNonce++
+                        loadChallenge(it)
                     }
                 },
             )
@@ -219,6 +325,26 @@ fun MonochromeVerifyAlert(
     }
 }
 
+private const val CHALLENGE_TIMEOUT_MS = 45_000L
+
+internal fun isAllowedChallengeNavigation(
+    uri: Uri,
+    isMainFrame: Boolean,
+    challengeOrigin: String,
+): Boolean {
+    val scheme = uri.scheme?.lowercase().orEmpty()
+    if (scheme != "https" && scheme != "http") return false
+    val host = uri.host?.lowercase().orEmpty()
+    val embedHost = Uri.parse(MonochromeSession.CHALLENGE_EMBED_ORIGIN).host?.lowercase()
+    if (isMainFrame) return host == embedHost
+    val challengeHost = Uri.parse(challengeOrigin).host?.lowercase()
+    val path = uri.encodedPath.orEmpty().trimEnd('/')
+    if (host == challengeHost && path == "/challenge") return true
+    return host == "challenges.cloudflare.com" ||
+        host.endsWith(".cloudflare.com") ||
+        host.endsWith(".cloudflareinsights.com")
+}
+
 private fun challengeWrapperHtml(challengeUrl: String, challengeOrigin: String): String = """
 <!doctype html>
 <html>
@@ -226,11 +352,11 @@ private fun challengeWrapperHtml(challengeUrl: String, challengeOrigin: String):
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width,initial-scale=1" />
   </head>
-  <body style="margin:0;background:transparent;display:flex;justify-content:center;align-items:center;min-height:84px;">
+  <body style="margin:0;background:transparent;display:flex;justify-content:center;align-items:center;min-height:100px;">
     <iframe
       src="$challengeUrl"
       title="Monochrome Verification"
-      style="border:0;width:300px;height:65px;background:transparent;overflow:hidden;"
+      style="border:0;width:100%;max-width:300px;height:96px;background:transparent;overflow:hidden;"
       scrolling="no"
     ></iframe>
     <script>

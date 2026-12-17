@@ -206,6 +206,8 @@ object SourceRegistry {
                 when {
                     config.kind == SourceKind.YOUTUBE && !config.enabled -> config.copy(enabled = true)
                     config.kind == SourceKind.JIOSAAVN && forceJioSaavnOff -> config.copy(enabled = false)
+                    config.kind == SourceKind.MONOCHROME && MonochromeClient.isMonochromeStBase(config.baseUrl) ->
+                        config.tidied()
                     else -> config
                 }
             }

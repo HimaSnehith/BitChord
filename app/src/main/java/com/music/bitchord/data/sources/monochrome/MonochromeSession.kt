@@ -39,7 +39,14 @@ object MonochromeSession {
 
     private const val KEY_SESSION = "session"
     private const val KEY_EXPIRES = "expires"
-    private const val RENEW_MARGIN_SECS = 30L * 60L
+    private const val KEY_VERIFIED_AT = "verified_at"
+    const val RENEW_MARGIN_SECS = 30L * 60L
+
+    enum class Status {
+        ACTIVE,
+        EXPIRING_SOON,
+        NEEDED,
+    }
 
     private val PROTECTED_HOSTS = setOf(
         "apiv2.monochrome.st",
@@ -71,6 +78,12 @@ object MonochromeSession {
     private val _verifyRequested = MutableStateFlow(false)
     val verifyRequested = _verifyRequested.asStateFlow()
 
+    private val _expiresAt = MutableStateFlow(0L)
+    val expiresAt = _expiresAt.asStateFlow()
+
+    private val _lastVerifiedAt = MutableStateFlow(0L)
+    val lastVerifiedAt = _lastVerifiedAt.asStateFlow()
+
     fun requestVerification() {
         _verifyRequested.value = true
     }
@@ -88,6 +101,8 @@ object MonochromeSession {
         prefs = store
         cachedSession = store.getString(KEY_SESSION, null)?.takeIf { it.isNotBlank() }
         cachedExpiresAt = store.getLong(KEY_EXPIRES, 0L)
+        _expiresAt.value = cachedExpiresAt
+        _lastVerifiedAt.value = store.getLong(KEY_VERIFIED_AT, 0L)
         refreshFlags()
     }
 
@@ -100,6 +115,22 @@ object MonochromeSession {
     }
 
     fun expiresAtEpochSec(): Long = cachedExpiresAt
+
+    fun remainingSeconds(nowSec: Long = System.currentTimeMillis() / 1000L): Long {
+        if (cachedSession.isNullOrBlank() || cachedExpiresAt <= 0L) return 0L
+        return (cachedExpiresAt - nowSec).coerceAtLeast(0L)
+    }
+
+    fun status(nowSec: Long = System.currentTimeMillis() / 1000L): Status {
+        if (_needsVerification.value || cachedSession.isNullOrBlank()) return Status.NEEDED
+        if (cachedExpiresAt <= 0L) return Status.ACTIVE
+        val remaining = cachedExpiresAt - nowSec
+        return when {
+            remaining <= 0L -> Status.NEEDED
+            remaining <= RENEW_MARGIN_SECS -> Status.EXPIRING_SOON
+            else -> Status.ACTIVE
+        }
+    }
 
     fun isProtectedHost(url: String): Boolean {
         val host = url.toHttpUrlOrNull()?.host?.lowercase() ?: return false
@@ -118,11 +149,15 @@ object MonochromeSession {
 
     fun save(session: String, expiresAtEpochSec: Long) {
         val clean = session.trim()
+        val nowSec = System.currentTimeMillis() / 1000L
         cachedSession = clean.ifBlank { null }
         cachedExpiresAt = expiresAtEpochSec
+        _expiresAt.value = expiresAtEpochSec
+        _lastVerifiedAt.value = if (cachedSession != null) nowSec else 0L
         prefs?.edit()
             ?.putString(KEY_SESSION, clean)
             ?.putLong(KEY_EXPIRES, expiresAtEpochSec)
+            ?.putLong(KEY_VERIFIED_AT, _lastVerifiedAt.value)
             ?.apply()
         _needsVerification.value = false
         refreshFlags()
@@ -131,7 +166,9 @@ object MonochromeSession {
     fun markNeedsVerification() {
         cachedSession = null
         cachedExpiresAt = 0L
-        prefs?.edit()?.remove(KEY_SESSION)?.remove(KEY_EXPIRES)?.apply()
+        _expiresAt.value = 0L
+        _lastVerifiedAt.value = 0L
+        prefs?.edit()?.remove(KEY_SESSION)?.remove(KEY_EXPIRES)?.remove(KEY_VERIFIED_AT)?.apply()
         _verified.value = false
         _needsVerification.value = true
     }
@@ -139,7 +176,9 @@ object MonochromeSession {
     fun clear() {
         cachedSession = null
         cachedExpiresAt = 0L
-        prefs?.edit()?.remove(KEY_SESSION)?.remove(KEY_EXPIRES)?.apply()
+        _expiresAt.value = 0L
+        _lastVerifiedAt.value = 0L
+        prefs?.edit()?.remove(KEY_SESSION)?.remove(KEY_EXPIRES)?.remove(KEY_VERIFIED_AT)?.apply()
         _verified.value = false
         _needsVerification.value = false
     }

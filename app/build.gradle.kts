@@ -115,12 +115,18 @@ android {
         buildConfigField("String", "UPDATE_APK_PREFIX", "\"BitChord-\"")
     }
 
+    val targetAbi = providers.gradleProperty("abi").orNull?.trim()?.takeIf { it.isNotEmpty() }
     splits {
         abi {
             isEnable = true
             reset()
-            include("armeabi-v7a", "arm64-v8a", "x86_64")
-            isUniversalApk = true
+            if (targetAbi != null) {
+                include(targetAbi)
+                isUniversalApk = false
+            } else {
+                include("armeabi-v7a", "arm64-v8a", "x86_64")
+                isUniversalApk = true
+            }
         }
     }
 

@@ -13,8 +13,11 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.core.content.ContextCompat
 import com.music.bitchord.playback.audio.LosslessOutput
 import com.music.bitchord.playback.audio.bluetooth.CodecSettings
+import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectDragGestures
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
@@ -26,6 +29,8 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.Bluetooth
@@ -59,6 +64,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
@@ -69,6 +75,7 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import androidx.compose.ui.zIndex
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.music.bitchord.R
@@ -321,18 +328,25 @@ fun SourcesScreen(
                 BluetoothCodecUpgradeRow(current = current, better = better)
             }
 
-            val hasMonochromeSt = configs.any {
-                it.kind == SourceKind.MONOCHROME && MonochromeClient.isMonochromeStBase(it.baseUrl)
-            }
-            if (hasMonochromeSt) {
-                var nowSec by remember { mutableLongStateOf(System.currentTimeMillis() / 1000L) }
-                LaunchedEffect(monochromeVerified, monochromeExpiresAt, monochromeNeedsVerify) {
-                    while (true) {
-                        nowSec = System.currentTimeMillis() / 1000L
-                        delay(30_000L)
-                    }
+            RowDivider()
+            AddSourceRow(
+                onClick = { onEditSource(SourceConfig(kind = SourceKind.ADDON)) },
+            )
+        }
+
+        val hasMonochromeSt = configs.any {
+            it.kind == SourceKind.MONOCHROME && MonochromeClient.isMonochromeStBase(it.baseUrl)
+        }
+        if (hasMonochromeSt) {
+            var nowSec by remember { mutableLongStateOf(System.currentTimeMillis() / 1000L) }
+            LaunchedEffect(monochromeVerified, monochromeExpiresAt, monochromeNeedsVerify) {
+                nowSec = System.currentTimeMillis() / 1000L
+                while (monochromeVerified && monochromeExpiresAt > 0L) {
+                    delay(1_000L)
+                    nowSec = System.currentTimeMillis() / 1000L
                 }
-                RowDivider()
+            }
+            SettingsGroup(header = "Monochrome Session") {
                 MonochromeSessionRow(
                     status = MonochromeSession.status(nowSec),
                     remainingSeconds = MonochromeSession.remainingSeconds(nowSec),
@@ -342,11 +356,6 @@ fun SourcesScreen(
                     onClear = { MonochromeSession.clear() },
                 )
             }
-
-            RowDivider()
-            AddSourceRow(
-                onClick = { onEditSource(SourceConfig(kind = SourceKind.ADDON)) },
-            )
         }
 
         // A personal library rather than a catalogue in the order above: it
@@ -694,12 +703,12 @@ private fun MonochromeSessionRow(
     onClick: () -> Unit,
     onClear: () -> Unit,
 ) {
-    val accentColor = when (status) {
-        MonochromeSession.Status.ACTIVE -> MaterialTheme.colorScheme.primary
-        MonochromeSession.Status.EXPIRING_SOON -> Color(0xFFE5A00D)
-        MonochromeSession.Status.NEEDED -> MaterialTheme.colorScheme.error
+    val dotColor = when (status) {
+        MonochromeSession.Status.ACTIVE -> Color(0xFF30D158)
+        MonochromeSession.Status.EXPIRING_SOON -> Color(0xFFFF9F0A)
+        MonochromeSession.Status.NEEDED -> Color(0xFFFF453A)
     }
-    val remainingText = remember(remainingSeconds) { formatTokenRemaining(remainingSeconds) }
+    val remainingText = formatTokenRemaining(remainingSeconds)
     val headline = when (status) {
         MonochromeSession.Status.ACTIVE -> stringResource(R.string.monochrome_session_verified)
         MonochromeSession.Status.EXPIRING_SOON -> stringResource(R.string.monochrome_session_expiring)
@@ -707,63 +716,97 @@ private fun MonochromeSessionRow(
     }
     val detail = when {
         status == MonochromeSession.Status.ACTIVE && remainingText != null ->
-            stringResource(R.string.monochrome_session_active_detail, remainingText, endpointHost)
+            "Active · $remainingText left · $endpointHost"
         status == MonochromeSession.Status.EXPIRING_SOON && remainingText != null ->
-            stringResource(R.string.monochrome_session_expiring_detail, remainingText, endpointHost)
-        else -> stringResource(R.string.monochrome_session_needed_detail, endpointHost)
+            "Expiring soon · $remainingText left · $endpointHost"
+        else ->
+            stringResource(R.string.monochrome_session_needed_detail, endpointHost)
     }
+    val actionLabel = if (status == MonochromeSession.Status.ACTIVE || status == MonochromeSession.Status.EXPIRING_SOON) {
+        "Renew"
+    } else {
+        "Verify"
+    }
+    val pillBg = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.08f)
 
     Row(
         modifier = Modifier
             .fillMaxWidth()
             .clickable(onClick = onClick)
             .heightIn(min = 60.dp)
-            .padding(horizontal = ROW_INSET, vertical = 10.dp),
+            .padding(horizontal = ROW_INSET, vertical = 11.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        Spacer(Modifier.width(24.dp))
-        Icon(
-            imageVector = SfIcons.GraphicEq,
-            contentDescription = null,
-            tint = accentColor,
-            modifier = Modifier.size(ICON_SIZE),
+        Box(
+            modifier = Modifier
+                .size(8.dp)
+                .clip(CircleShape)
+                .background(dotColor),
         )
-        Spacer(Modifier.width(ICON_GAP))
+        Spacer(Modifier.width(12.dp))
         Column(Modifier.weight(1f)) {
             Text(
                 text = headline,
                 style = MaterialTheme.typography.bodyLarge,
-                color = accentColor,
+                color = MaterialTheme.colorScheme.onSurface,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
             )
             Text(
                 text = detail,
                 style = MaterialTheme.typography.bodyMedium,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                color = if (status == MonochromeSession.Status.NEEDED) dotColor else MaterialTheme.colorScheme.onSurfaceVariant,
                 maxLines = 2,
             )
         }
-        if (hasStoredSession) {
-            Text(
-                text = stringResource(R.string.monochrome_session_clear),
-                style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Medium),
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
+        Spacer(Modifier.width(8.dp))
+        Row(
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Box(
                 modifier = Modifier
-                    .clickable(onClick = onClear)
-                    .padding(horizontal = 8.dp, vertical = 6.dp),
-            )
+                    .clip(RoundedCornerShape(50))
+                    .background(pillBg)
+                    .clickable(onClick = onClick)
+                    .padding(horizontal = 10.dp, vertical = 5.dp),
+            ) {
+                Text(
+                    text = actionLabel,
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.Medium,
+                    color = MaterialTheme.colorScheme.onSurface,
+                )
+            }
+            if (hasStoredSession) {
+                Box(
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(50))
+                        .background(pillBg)
+                        .clickable(onClick = onClear)
+                        .padding(horizontal = 10.dp, vertical = 5.dp),
+                ) {
+                    Text(
+                        text = stringResource(R.string.monochrome_session_clear),
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.Medium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+            }
         }
     }
 }
 
 private fun formatTokenRemaining(seconds: Long): String? {
     if (seconds <= 0L) return null
-    val totalMinutes = (seconds / 60L).coerceAtLeast(1L)
-    val hours = totalMinutes / 60L
-    val mins = totalMinutes % 60L
+    val hours = seconds / 3600L
+    val mins = (seconds % 3600L) / 60L
+    val secs = seconds % 60L
     return when {
-        hours > 0L && mins > 0L -> "${hours}h ${mins}m"
-        hours > 0L -> "${hours}h"
-        else -> "${mins}m"
+        hours > 0L -> "${hours}h ${mins}m"
+        mins > 0L -> "${mins}m ${secs}s"
+        else -> "${secs}s"
     }
 }
 

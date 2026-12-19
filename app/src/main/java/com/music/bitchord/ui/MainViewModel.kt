@@ -1675,10 +1675,9 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                 .collect { reloadRemoteDetail(com.music.bitchord.data.smb.SmbConfig.BROWSE_ID) }
         }
         viewModelScope.launch {
-            // A leftover APK only means "Install Now" for the session that
-            // downloaded it — see AppUpdateChecker.clearCache.
+            // Automatic upstream GitHub release polling disabled for fork builds;
+            // clear any stale cached update APKs only.
             AppUpdateChecker.clearCache(getApplication())
-            AppUpdateChecker.check()
         }
     }
 

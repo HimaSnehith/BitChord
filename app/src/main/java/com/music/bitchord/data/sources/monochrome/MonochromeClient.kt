@@ -390,8 +390,9 @@ class MonochromeClient(
             QUALITY_HIGH -> "high"
             else -> "lossless"
         }
-        val listenUrl = tracksEndpoint(base, listOf("listen", trackId), mapOf("q" to q))
-            .let { url -> attachSessionIfPresent(url, base) }
+        val listenStream = suspend {
+            probeDirectAudioStream(base, trackId, q)
+        }
         val playUrl = tracksEndpoint(base, listOf("play", trackId), mapOf("q" to q))
             .let { url -> attachSessionIfPresent(url, base) }
 
@@ -400,7 +401,7 @@ class MonochromeClient(
         val preferListen = tracksApiUsesDynamicEndpoints || ':' in trackId
         val firstError = try {
             if (preferListen) {
-                return probeDirectAudioStream(listenUrl, q)
+                return listenStream()
             } else {
                 when (val playResult = fetchJsonOrAudioStream(playUrl, base, q)) {
                     is PlayOrDirect.Json -> return parseTracksPlayResponse(base, playResult.root, q)
@@ -423,7 +424,7 @@ class MonochromeClient(
                     is PlayOrDirect.Audio -> playResult.stream
                 }
             } else {
-                probeDirectAudioStream(listenUrl, q)
+                listenStream()
             }
         } catch (e: MonochromeAuthRequiredException) {
             MonochromeSession.markNeedsVerification()
@@ -589,10 +590,18 @@ class MonochromeClient(
         }
     }
 
-    private suspend fun probeDirectAudioStream(url: String, requestedQ: String): MonochromeStream.Direct {
+    private suspend fun probeDirectAudioStream(base: String, trackId: String, requestedQ: String): MonochromeStream.Direct {
         var lastError: Throwable? = null
+        var failedSource: String? = null
         for (attempt in 0..1) {
             if (attempt > 0) delay(250L)
+            val params = buildMap {
+                put("q", requestedQ)
+                if (attempt > 0) put("n", attempt.toString())
+                failedSource?.let { put("failed", it) }
+            }
+            val url = tracksEndpoint(base, listOf("listen", trackId), params)
+                .let { built -> attachSessionIfPresent(built, base) }
             val request = Request.Builder()
                 .url(url)
                 .header("Range", "bytes=0-${PROBE_BYTES - 1}")
@@ -600,8 +609,10 @@ class MonochromeClient(
                 .header("User-Agent", USER_AGENT)
                 .build()
 
+            var attemptSource: String? = null
             val result = try {
                 executeCancellable(requestClient.newCall(request)) { response ->
+                    attemptSource = response.header("X-Source")?.trim()?.takeIf { it.isNotEmpty() }
                     if (!response.isSuccessful) {
                         val err = httpError(response.code)
                         return@executeCancellable Result.failure<MonochromeStream.Direct>(err)
@@ -633,6 +644,7 @@ class MonochromeClient(
                 Result.failure(t)
             }
             result.getOrNull()?.let { return it }
+            if (attemptSource != null) failedSource = attemptSource
             val err = result.exceptionOrNull()!!
             if (err is MonochromeAuthRequiredException ||
                 err is java.io.InterruptedIOException ||
@@ -789,7 +801,8 @@ class MonochromeClient(
                 if (obj["playable"]?.jsonPrimitive?.booleanOrNull == false) continue
 
                 val id = (obj["trackId"]?.jsonPrimitive?.contentOrNull
-                    ?: obj["id"]?.jsonPrimitive?.contentOrNull)
+                    ?: obj["id"]?.jsonPrimitive?.contentOrNull
+                    ?: obj["recordingId"]?.jsonPrimitive?.contentOrNull)
                     ?.trim()?.takeIf { it.isNotEmpty() } ?: continue
                 if (id in out) continue
                 val title = obj["title"]?.jsonPrimitive?.contentOrNull?.trim()

@@ -648,4 +648,36 @@ class MonochromeSourceTest {
             .first { it.id == "mono-legacy" }
         assertEquals(MonochromeEndpoints.DEFAULT_API_ROOT, migrated.baseUrl)
     }
+
+    @Test
+    fun `listen retries with n=1 and failed=X-Source when primary upstream fails`() = runBlocking {
+        MonochromeSession.save("sess-retry", 9999999999L)
+        var calls = 0
+        routes["/listen/x:retry1"] = { req ->
+            calls++
+            if (calls == 1) {
+                MockResponse()
+                    .setResponseCode(503)
+                    .setHeader("X-Source", "upstream-a")
+            } else {
+                assertEquals("1", req.requestUrl?.queryParameter("n"))
+                assertEquals("upstream-a", req.requestUrl?.queryParameter("failed"))
+                MockResponse()
+                    .setResponseCode(206)
+                    .setHeader("Content-Type", "audio/flac")
+                    .setHeader("X-Lossless", "true")
+                    .setBody("fLaCmockbytes")
+            }
+        }
+
+        val client = MonochromeClient(baseUrl(), useTracksApi = true)
+        val s = MonochromeSource(
+            SourceConfig(id = "mono-st", kind = SourceKind.MONOCHROME, label = "Monochrome", baseUrl = baseUrl()),
+            client = client,
+        )
+        val stream = s.stream("x:retry1", StreamRequest.Lossless)
+        assertNotNull(stream)
+        assertEquals(2, calls)
+        assertEquals("flac", stream!!.format.codec)
+    }
 }

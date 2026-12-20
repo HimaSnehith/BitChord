@@ -287,6 +287,12 @@ object AppSettings {
      */
     val exportDownloads = MutableStateFlow(false)
 
+    /** Where downloaded tracks are saved (`INTERNAL` vs removable `SD_CARD`). */
+    val downloadStorage = MutableStateFlow(StorageTarget.INTERNAL)
+
+    /** Where [AudioCache] stores cached tracks (`INTERNAL` vs removable `SD_CARD`). */
+    val audioCacheStorage = MutableStateFlow(StorageTarget.INTERNAL)
+
     /**
      * Check the playlists downloaded whole for newly added songs and download
      * them, in the background. Off by default: it spends data and storage
@@ -1211,6 +1217,8 @@ object AppSettings {
         downloadQuality.value = readDownloadQuality()
         wifiOnlyDownloads.value = prefs.getBoolean(KEY_WIFI_ONLY_DOWNLOADS, true)
         exportDownloads.value = prefs.getBoolean(KEY_EXPORT_DOWNLOADS, false)
+        downloadStorage.value = readStorageTarget(KEY_DOWNLOAD_STORAGE)
+        audioCacheStorage.value = readStorageTarget(KEY_AUDIO_CACHE_STORAGE)
         syncDownloadedPlaylists.value = prefs.getBoolean(KEY_SYNC_DOWNLOADED_PLAYLISTS, false)
         downloadLikedSongs.value = prefs.getBoolean(KEY_DOWNLOAD_LIKED_SONGS, false)
         crossfadeSeconds.value = prefs.getInt(KEY_CROSSFADE, 0)
@@ -2242,6 +2250,20 @@ object AppSettings {
         prefs.edit().putBoolean(KEY_EXPORT_DOWNLOADS, value).apply()
     }
 
+    fun setDownloadStorage(value: StorageTarget) {
+        downloadStorage.value = value
+        prefs.edit().putString(KEY_DOWNLOAD_STORAGE, value.name).apply()
+    }
+
+    fun setAudioCacheStorage(value: StorageTarget) {
+        audioCacheStorage.value = value
+        prefs.edit().putString(KEY_AUDIO_CACHE_STORAGE, value.name).apply()
+    }
+
+    private fun readStorageTarget(key: String): StorageTarget = runCatching {
+        StorageTarget.valueOf(prefs.getString(key, null) ?: StorageTarget.INTERNAL.name)
+    }.getOrDefault(StorageTarget.INTERNAL)
+
     fun setSyncDownloadedPlaylists(value: Boolean) {
         syncDownloadedPlaylists.value = value
         prefs.edit().putBoolean(KEY_SYNC_DOWNLOADED_PLAYLISTS, value).apply()
@@ -2717,6 +2739,8 @@ object AppSettings {
     private const val KEY_QUALITY_DOWNLOAD = "audio_quality_download"
     private const val KEY_WIFI_ONLY_DOWNLOADS = "wifi_only_downloads"
     private const val KEY_EXPORT_DOWNLOADS = "export_downloads"
+    private const val KEY_DOWNLOAD_STORAGE = "download_storage"
+    private const val KEY_AUDIO_CACHE_STORAGE = "audio_cache_storage"
     private const val KEY_SYNC_DOWNLOADED_PLAYLISTS = "sync_downloaded_playlists"
     private const val KEY_DOWNLOAD_LIKED_SONGS = "download_liked_songs"
     private const val KEY_CROSSFADE = "crossfade_seconds"

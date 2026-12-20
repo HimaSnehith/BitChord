@@ -25,6 +25,8 @@ import java.io.IOException
 import com.music.bitchord.data.innertube.StreamResolver
 import com.music.bitchord.data.model.Song
 import com.music.bitchord.data.settings.AppSettings
+import com.music.bitchord.data.settings.StorageTarget
+import com.music.bitchord.data.settings.StorageVolumes
 import com.music.bitchord.data.sources.DeviceCodecs
 import com.music.bitchord.data.sources.SourceKind
 import com.music.bitchord.data.sources.SourceRegistry
@@ -224,9 +226,17 @@ object AudioCache {
     fun init(context: Context) {
         appContext = context.applicationContext
         evictor.maxBytes = AppSettings.audioCacheLimitBytes.value
-        val dir = File(context.noBackupFilesDir, CACHE_DIR_NAME)
+        val targetStorage = AppSettings.audioCacheStorage.value
+        val dir = StorageVolumes.audioCacheDir(context, targetStorage)
         val databaseProvider = StandaloneDatabaseProvider(context)
+        val internalDir = StorageVolumes.internalAudioCacheDir(context)
+        val sdDir = StorageVolumes.sdAudioCacheDir(context)
         migrateFromCacheDir(File(context.cacheDir, LEGACY_CACHE_DIR_NAME), dir, databaseProvider)
+        if (targetStorage == StorageTarget.SD_CARD && dir != internalDir) {
+            migrateCacheVolume(from = internalDir, to = dir, databaseProvider = databaseProvider)
+        } else if (targetStorage == StorageTarget.INTERNAL && sdDir != null && dir != sdDir) {
+            migrateCacheVolume(from = sdDir, to = dir, databaseProvider = databaseProvider)
+        }
         cache = SimpleCache(dir, evictor, databaseProvider)
         // Builds before album/explicit/video-aware and credit-aware matching
         // may have cached a completely different recording under a YouTube
@@ -264,6 +274,28 @@ object AudioCache {
                 evictor.maxBytes = maxBytes
                 evictor.applyNow(cache)
             }
+        }
+    }
+
+    /** Moves the audio cache between internal storage and the SD card when the user changes location. */
+    private fun migrateCacheVolume(from: File, to: File, databaseProvider: StandaloneDatabaseProvider) {
+        if (!from.isDirectory || from == to) return
+        val hasSourceFiles = from.list()?.isNotEmpty() == true
+        if (!hasSourceFiles) return
+        val targetPopulated = to.isDirectory && (to.list()?.isNotEmpty() == true)
+        if (targetPopulated) return
+        to.parentFile?.mkdirs()
+        runCatching {
+            if (from.copyRecursively(to, overwrite = true)) {
+                from.deleteRecursively()
+                TrackLog.d(TAG, "migrated song cache to ${to.path}")
+            } else {
+                to.deleteRecursively()
+            }
+        }.onFailure { err ->
+            TrackLog.w(TAG, "could not migrate song cache to ${to.path}: ${err.message}")
+            runCatching { SimpleCache.delete(to, databaseProvider) }
+            to.deleteRecursively()
         }
     }
 
@@ -466,7 +498,8 @@ object AudioCache {
                 when {
                     rendition != null -> "$videoId#$rendition"
                     SourceResolver.canSubstituteForYouTube() ->
-                        "$videoId#alt${atmosKeySuffix()}".let { completeSibling(videoId, it) ?: it }
+                        completeUpgradedKey(videoId)
+                            ?: "$videoId#alt${atmosKeySuffix()}".let { completeSibling(videoId, it) ?: it }
                     else -> completeSibling(videoId, videoId) ?: videoId
                 }
             }
@@ -519,6 +552,19 @@ object AudioCache {
      * second, byte-identical 3.8 MB itag 251 file under the plain key, while
      * offline plays came straight off disk.
      */
+    /**
+     * Complete upgraded copy (`#hifi` / `#hifi-*`) on disk with a valid audio
+     * container, so replaying an upgraded Monochrome track serves the lossless
+     * copy straight from cache without re-fetching it over mobile data.
+     */
+    private fun completeUpgradedKey(videoId: String): String? {
+        if (!::cache.isInitialized) return null
+        val hifiKey = "$videoId#hifi"
+        if (isComplete(hifiKey) && containerOf(hifiKey) != null) return hifiKey
+        return cache.keys
+            .firstOrNull { it.startsWith("$videoId#hifi-") && isComplete(it) && containerOf(it) != null }
+    }
+
     private fun completeSibling(videoId: String, preferred: String): String? {
         if (!::cache.isInitialized) return null
         // Ahead of the connectivity check, which is a binder call: nearly every
@@ -526,7 +572,9 @@ object AudioCache {
         if (cache.getCachedSpans(preferred).isNotEmpty()) return null
         val siblings = listOf(videoId, "$videoId$ALT_SUFFIX", "$videoId$ALT_SUFFIX-noatmos")
             .filter { it != preferred }
-        if (isOffline()) return siblings.firstOrNull(::isComplete)
+        if (isOffline()) {
+            return siblings.firstOrNull(::isComplete) ?: completeUpgradedKey(videoId)
+        }
         if (preferred != videoId) return null
         return siblings.firstOrNull { key -> isComplete(key) && isKeptOrigin(key) }
     }
@@ -1126,7 +1174,7 @@ object AudioCache {
      *    song. WebM, MP4 and FLAC pass, as [cachedContainerOf] reads them.
      */
     private fun keepsAddonCopy(key: String): Boolean =
-        !key.contains("#hifi") && isComplete(key) && containerOf(key) != null
+        isComplete(key) && containerOf(key) != null
 
     /** The part of a cache key that names the track, before any `#rendition`; see [keyFactory]. */
     private fun cacheKeyBaseOf(mediaId: String): String =

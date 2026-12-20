@@ -28,7 +28,7 @@ internal object OfflineHls {
         lyrics: LyricsTag.Embeddable?,
         artwork: MediaTagger.Artwork?,
     ): Uri = withContext(Dispatchers.IO) {
-        val root = File(File(context.filesDir, "offline-hls"), offlinePackageDirName(id))
+        val root = DownloadStore.packageDir(context, offlinePackageDirName(id))
         root.deleteRecursively()
         if (!root.mkdirs()) error("Could not create offline HLS package")
         try {

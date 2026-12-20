@@ -161,6 +161,8 @@ import com.music.bitchord.data.LocalMediaRepository
 import com.music.bitchord.data.NerdStats
 import com.music.bitchord.data.listentogether.ListenTogether
 import com.music.bitchord.data.settings.AppSettings
+import com.music.bitchord.data.settings.StorageTarget
+import com.music.bitchord.data.settings.StorageVolumes
 import com.music.bitchord.data.settings.OutputPcmMode
 import com.music.bitchord.data.settings.BitPerfectMode
 import com.music.bitchord.playback.AudioOutputStatus
@@ -304,6 +306,9 @@ fun SettingsScreen(
     val cacheLimitBytes by AppSettings.audioCacheLimitBytes.collectAsStateWithLifecycle()
     val showCacheFolder by AppSettings.showCacheFolder.collectAsStateWithLifecycle()
     val downloadQuality by AppSettings.downloadQuality.collectAsStateWithLifecycle()
+    val downloadStorage by AppSettings.downloadStorage.collectAsStateWithLifecycle()
+    val audioCacheStorage by AppSettings.audioCacheStorage.collectAsStateWithLifecycle()
+    val sdCardMounted = remember(context) { StorageVolumes.isSdCardMounted(context) }
     val wifiOnlyDownloads by AppSettings.wifiOnlyDownloads.collectAsStateWithLifecycle()
     val exportDownloads by AppSettings.exportDownloads.collectAsStateWithLifecycle()
     val syncDownloadedPlaylists by AppSettings.syncDownloadedPlaylists.collectAsStateWithLifecycle()
@@ -671,6 +676,16 @@ fun SettingsScreen(
                     checked = exportDownloads,
                     onCheckedChange = AppSettings::setExportDownloads,
                     subtitle = "Music/BitChord".takeIf { exportDownloads },
+                )
+            }
+            val downloadLocationTitle = stringResource(R.string.download_location)
+            row(downloadLocationTitle, "sd card", "storage", "internal", "external") {
+                SettingsRow(
+                    icon = SfIcons.Storage,
+                    title = downloadLocationTitle,
+                    subtitle = storageTargetDetail(context, downloadStorage, sdCardMounted),
+                    value = storageTargetLabel(downloadStorage),
+                    onClick = { onOpenChoice(SettingsChoiceKind.DOWNLOAD_STORAGE) },
                 )
             }
             val syncPlaylistsTitle = stringResource(R.string.sync_downloaded_playlists)
@@ -1721,6 +1736,16 @@ fun SettingsScreen(
                         )
                     },
                     onClick = { AppSettings.setShowCacheFolder(!showCacheFolder) },
+                )
+            }
+            val songCacheLocationTitle = stringResource(R.string.song_cache_location)
+            row(songCacheLocationTitle, "sd card", "cache", "internal", "external") {
+                SettingsRow(
+                    icon = SfIcons.Storage,
+                    title = songCacheLocationTitle,
+                    subtitle = storageTargetDetail(context, audioCacheStorage, sdCardMounted),
+                    value = storageTargetLabel(audioCacheStorage),
+                    onClick = { onOpenChoice(SettingsChoiceKind.AUDIO_CACHE_STORAGE) },
                 )
             }
             val songCacheLimitTitle = stringResource(R.string.song_cache_limit)
@@ -3206,6 +3231,8 @@ enum class SettingsChoiceKind(@param:StringRes val title: Int) {
     AUDIO_QUALITY_WIFI(R.string.on_wifi),
     AUDIO_QUALITY_CELLULAR(R.string.on_mobile_data),
     DOWNLOAD_QUALITY(R.string.download_quality),
+    DOWNLOAD_STORAGE(R.string.download_location),
+    AUDIO_CACHE_STORAGE(R.string.song_cache_location),
     AUTOMIX_PERFORMANCE(R.string.automix_performance),
     BIT_PERFECT(R.string.bit_perfect_output),
     FONT(R.string.font),
@@ -3341,9 +3368,62 @@ fun SettingsChoicePage(
                     onChosen()
                 }
             }
+
+            SettingsChoiceKind.DOWNLOAD_STORAGE, SettingsChoiceKind.AUDIO_CACHE_STORAGE -> {
+                val context = LocalContext.current
+                val isCache = choice == SettingsChoiceKind.AUDIO_CACHE_STORAGE
+                val selected by (if (isCache) AppSettings.audioCacheStorage else AppSettings.downloadStorage)
+                    .collectAsStateWithLifecycle()
+                val sdCardMounted = remember(context) { StorageVolumes.isSdCardMounted(context) }
+                ChoiceGroup(
+                    options = StorageTarget.entries,
+                    selected = selected,
+                    label = { storageTargetLabel(it) },
+                    detail = { storageTargetDetail(context, it, sdCardMounted) },
+                    footer = stringResource(
+                        if (isCache) R.string.song_cache_location_footer else R.string.download_location_footer,
+                    ),
+                    enabled = { it == StorageTarget.INTERNAL || sdCardMounted },
+                ) { target ->
+                    if (isCache) {
+                        if (target != selected) {
+                            AppSettings.setAudioCacheStorage(target)
+                            val label = context.getString(
+                                if (target == StorageTarget.SD_CARD) R.string.storage_sd_card else R.string.storage_internal,
+                            )
+                            Toast.makeText(
+                                context,
+                                context.getString(R.string.song_cache_location_restart, label),
+                                Toast.LENGTH_LONG,
+                            ).show()
+                        }
+                    } else {
+                        AppSettings.setDownloadStorage(target)
+                    }
+                    onChosen()
+                }
+            }
         }
         Spacer(Modifier.height(32.dp))
     }
+}
+
+@Composable
+private fun storageTargetLabel(target: StorageTarget): String = stringResource(
+    when (target) {
+        StorageTarget.INTERNAL -> R.string.storage_internal
+        StorageTarget.SD_CARD -> R.string.storage_sd_card
+    },
+)
+
+@Composable
+private fun storageTargetDetail(context: Context, target: StorageTarget, sdMounted: Boolean): String {
+    if (target == StorageTarget.SD_CARD && !sdMounted) {
+        return stringResource(R.string.storage_sd_unavailable)
+    }
+    val free = remember(context, target, sdMounted) { StorageVolumes.availableBytes(context, target) }
+        ?: return stringResource(R.string.storage_sd_unavailable)
+    return stringResource(R.string.storage_free_detail, StorageVolumes.formatFreeBytes(free))
 }
 
 /**

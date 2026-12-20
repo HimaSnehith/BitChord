@@ -1634,4 +1634,13 @@
     <string name="connect_addon_already">%1$s is already here</string>
     <string name="connect_addon_failed">Couldn\'t add %1$s</string>
     <string name="connect_footer">Works on the same Wi-Fi or Ethernet network, on this phone\'s hotspot, and over USB tethering. A paired PC reconnects by itself, even after a restart or an IP address change.</string>
+    <string name="download_location">Download location</string>
+    <string name="download_location_footer">Choose where newly downloaded songs are stored. Existing downloads remain playable from where they were saved.</string>
+    <string name="song_cache_location">Song cache location</string>
+    <string name="song_cache_location_footer">Cached songs reduce mobile data usage and stay playable offline. Switching locations moves your existing cache on the next app restart.</string>
+    <string name="song_cache_location_restart">Song cache will move to %1$s on next app restart</string>
+    <string name="storage_internal">Internal storage</string>
+    <string name="storage_sd_card">SD card</string>
+    <string name="storage_free_detail">%1$s free</string>
+    <string name="storage_sd_unavailable">No removable SD card detected</string>
 </resources>

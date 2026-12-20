@@ -10,6 +10,8 @@ import android.os.StatFs
 import android.provider.MediaStore
 import com.music.bitchord.data.DebugLog as Log
 import com.music.bitchord.data.settings.AppSettings
+import com.music.bitchord.data.settings.StorageTarget
+import com.music.bitchord.data.settings.StorageVolumes
 import androidx.annotation.RequiresApi
 import com.music.bitchord.data.model.Song
 import java.io.File
@@ -269,13 +271,14 @@ internal fun nextAvailableName(name: String, taken: (String) -> Boolean): String
         } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             mediaStoreEntry(context, name)
         } else {
-            legacyFile(name).takeIf { it.exists() }?.let(Uri::fromFile)
+            legacyFile(context, name).takeIf { it.exists() }?.let(Uri::fromFile)
         }
 
     @RequiresApi(Build.VERSION_CODES.Q)
     private fun mediaStoreEntry(context: Context, name: String): Uri? = runCatching {
+        val collection = StorageVolumes.downloadCollectionUri(context, AppSettings.downloadStorage.value)
         context.contentResolver.query(
-            MediaStore.Audio.Media.EXTERNAL_CONTENT_URI,
+            collection,
             arrayOf(MediaStore.MediaColumns._ID),
             "${MediaStore.MediaColumns.DISPLAY_NAME} = ? AND " +
                 "${MediaStore.MediaColumns.RELATIVE_PATH} LIKE ?",
@@ -283,7 +286,7 @@ internal fun nextAvailableName(name: String, taken: (String) -> Boolean): String
             null,
         )?.use { cursor ->
             if (!cursor.moveToFirst()) return@use null
-            MediaStore.Audio.Media.EXTERNAL_CONTENT_URI.buildUpon()
+            collection.buildUpon()
                 .appendPath(cursor.getLong(0).toString())
                 .build()
         }
@@ -424,7 +427,8 @@ internal fun nextAvailableName(name: String, taken: (String) -> Boolean): String
             // means one of those two is wrong about this device — worth saying
             // in those words the first time it happens again.
             val uri = runCatching {
-                context.contentResolver.insert(MediaStore.Audio.Media.EXTERNAL_CONTENT_URI, values)
+                val collection = StorageVolumes.downloadCollectionUri(context, AppSettings.downloadStorage.value)
+                context.contentResolver.insert(collection, values)
             }.getOrElse { cause ->
                 Log.w(TAG, "the media store refused $mimeType for $name: ${cause.message}")
                 error("Android won't store ${name.substringAfterLast('.', mimeType)} files in Music")
@@ -432,7 +436,7 @@ internal fun nextAvailableName(name: String, taken: (String) -> Boolean): String
             return Pending(context, uri, name, part = null, target = null)
         }
 
-        val target = legacyFile(name)
+        val target = legacyFile(context, name)
         val folder = target.parentFile ?: error("No Music folder on this device")
         if (!folder.exists() && !folder.mkdirs()) error("Could not create ${folder.path}")
         val part = File(folder, "$name.part")
@@ -440,24 +444,16 @@ internal fun nextAvailableName(name: String, taken: (String) -> Boolean): String
         return Pending(context, Uri.fromFile(target), name, part = part, target = target)
     }
 
-    @Suppress("DEPRECATION")
-    private fun legacyFile(name: String) = File(
-        File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_MUSIC), FOLDER),
+    private fun legacyFile(context: Context, name: String) = File(
+        StorageVolumes.legacyMusicDir(context, AppSettings.downloadStorage.value),
         name,
     )
 
-    /**
-     * The volume a download is about to be written to.
-     *
-     * Not always [Context.getFilesDir]. An exported download lands in the shared
-     * Music folder, which on many phones is a different volume — and the only
-     * one a full card affects — so measuring internal storage there answered the
-     * wrong question: a device with no room left in Music passed the check and
-     * then failed during the transfer. The copy that never leaves app storage
-     * does live under filesDir, and that is what is measured for it.
-     */
-    /** Where offline HLS and DASH packages live — one directory each. */
-    private fun packageRoot(context: Context): File = File(context.filesDir, "offline-hls")
+    private fun packageRoot(context: Context): File =
+        StorageVolumes.offlinePackagesDir(context, AppSettings.downloadStorage.value)
+
+    internal fun packageDir(context: Context, dirName: String): File =
+        File(packageRoot(context), dirName)
 
     /**
      * A package directory younger than this is assumed to be a download that is
@@ -524,20 +520,25 @@ internal fun nextAvailableName(name: String, taken: (String) -> Boolean): String
         nowMillis: Long = System.currentTimeMillis(),
         minAgeMillis: Long = ORPHAN_MIN_AGE_MS,
     ): Int {
-        val orphans = orphanedPackages(packageRoot(context), referenced, nowMillis, minAgeMillis)
+        val roots = listOfNotNull(
+            StorageVolumes.internalOfflinePackagesDir(context),
+            StorageVolumes.sdOfflinePackagesDir(context),
+        ).distinctBy { it.absolutePath }
+        val orphans = roots.flatMap { root ->
+            orphanedPackages(root, referenced, nowMillis, minAgeMillis)
+        }
         val removed = removePackages(orphans)
         if (removed > 0) Log.d(TAG, "reclaimed $removed orphaned offline packages")
         return removed
     }
 
     private fun freeSpacePath(context: Context): String =
-        if (AppSettings.exportDownloads.value) {
-            @Suppress("DEPRECATION")
-            Environment.getExternalStorageDirectory().path
-        } else {
-            context.filesDir.path
-        }
+        StorageVolumes.downloadFreeSpacePath(
+            context = context,
+            target = AppSettings.downloadStorage.value,
+            exported = AppSettings.exportDownloads.value,
+        )
 
     private fun privateFile(context: Context, name: String) =
-        File(File(context.filesDir, "downloads"), name)
+        File(StorageVolumes.privateDownloadsDir(context, AppSettings.downloadStorage.value), name)
 }

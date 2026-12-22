@@ -31,7 +31,7 @@ build-all: clean-apk
 install:
 	& '$(ADB)' install -r '$(APK)'; if ($$LASTEXITCODE -ne 0) { exit $$LASTEXITCODE }
 
-install apk: build install
+deploy: build install
 
 run: deploy
 

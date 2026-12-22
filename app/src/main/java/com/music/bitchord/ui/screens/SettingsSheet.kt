@@ -91,6 +91,7 @@ import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.material3.Slider
 import androidx.compose.material3.SliderDefaults
 import com.music.bitchord.ui.components.IosSwitch
@@ -379,6 +380,7 @@ fun SettingsScreen(
     var importStatus by remember { mutableStateOf<String?>(null) }
     var confirmImport by remember { mutableStateOf(false) }
     var confirmClearSongCache by remember { mutableStateOf(false) }
+    var showEditCacheLimit by remember { mutableStateOf(false) }
     var confirmDeleteAutomixModel by remember { mutableStateOf(false) }
     var showPerformanceWarning by remember { mutableStateOf(false) }
     var showPerformanceConfirmation by remember { mutableStateOf(false) }
@@ -1717,9 +1719,12 @@ fun SettingsScreen(
         }
 
         val cacheUnlimited = cacheLimitBytes == AppSettings.UNLIMITED_CACHE_LIMIT_BYTES
-        // The slider's last stop, one step past the largest fixed size, is
-        // "Unlimited" — see [AppSettings.setAudioCacheLimitBytes].
-        val cacheLimitMb = if (cacheUnlimited) CACHE_UNLIMITED_STOP_MB else (cacheLimitBytes / (1024 * 1024)).toInt()
+        val cacheLimitMb = (cacheLimitBytes / (1024 * 1024)).toInt()
+        val cacheLimitGb = if (cacheUnlimited) {
+            CACHE_UNLIMITED_STOP_GB
+        } else {
+            (cacheLimitBytes / (1024L * 1024L * 1024L)).toInt().coerceIn(AppSettings.MIN_CACHE_LIMIT_GB, AppSettings.MAX_CACHE_LIMIT_GB)
+        }
         val unlimitedLabel = stringResource(R.string.song_cache_unlimited)
         val cacheLimitLabel = if (cacheUnlimited) unlimitedLabel else formatCacheSize(cacheLimitMb)
         if (shows(SettingsCategory.STORAGE)) SearchableSettingsGroup(search, header = stringResource(R.string.storage)) {
@@ -1749,7 +1754,7 @@ fun SettingsScreen(
                 )
             }
             val songCacheLimitTitle = stringResource(R.string.song_cache_limit)
-            row(songCacheLimitTitle, "cache", "space", "unlimited") {
+            row(songCacheLimitTitle, "cache", "space", "unlimited", "gb") {
                 SliderRow(
                     icon = SfIcons.Storage,
                     title = songCacheLimitTitle,
@@ -1760,13 +1765,27 @@ fun SettingsScreen(
                         else -> stringResource(R.string.song_cache_limit_subtitle)
                     },
                     value = cacheLimitLabel,
-                    sliderValue = cacheLimitMb.toFloat(),
+                    sliderValue = cacheLimitGb.toFloat(),
                     onSliderValue = {
-                        AppSettings.setAudioCacheLimitBytes(it.roundToInt().toLong() * 1024 * 1024)
+                        val pickedGb = it.roundToInt()
+                        if (pickedGb >= CACHE_UNLIMITED_STOP_GB) {
+                            AppSettings.setAudioCacheLimitBytes(AppSettings.UNLIMITED_CACHE_LIMIT_BYTES)
+                        } else {
+                            AppSettings.setAudioCacheLimitBytes(pickedGb.toLong() * 1024L * 1024L * 1024L)
+                        }
                     },
-                    valueRange = (AppSettings.DEFAULT_CACHE_LIMIT_BYTES / (1024 * 1024)).toFloat()..
-                        CACHE_UNLIMITED_STOP_MB.toFloat(),
-                    steps = 19,
+                    valueRange = AppSettings.MIN_CACHE_LIMIT_GB.toFloat()..CACHE_UNLIMITED_STOP_GB.toFloat(),
+                    steps = CACHE_UNLIMITED_STOP_GB - AppSettings.MIN_CACHE_LIMIT_GB - 1,
+                )
+            }
+            val editCacheLimitTitle = "Edit cache limit"
+            row(editCacheLimitTitle, "cache", "manual", "custom", "1", "2", "4", "8", "16", "32", "64") {
+                SettingsRow(
+                    icon = SfIcons.Storage,
+                    title = editCacheLimitTitle,
+                    subtitle = "Choose 1–64 GB or Unlimited manually",
+                    value = cacheLimitLabel,
+                    onClick = { showEditCacheLimit = true },
                 )
             }
             val clearSongCacheTitle = stringResource(R.string.clear_song_cache)
@@ -2202,6 +2221,78 @@ fun SettingsScreen(
         }
     }
 
+    if (showEditCacheLimit) {
+        val currentUnlimited = cacheLimitBytes == AppSettings.UNLIMITED_CACHE_LIMIT_BYTES
+        val currentGb = (cacheLimitBytes / (1024L * 1024L * 1024L)).toInt()
+            .coerceIn(AppSettings.MIN_CACHE_LIMIT_GB, AppSettings.MAX_CACHE_LIMIT_GB)
+        val currentGbText = if (currentUnlimited) "" else currentGb.toString()
+        var text by remember(showEditCacheLimit) { mutableStateOf(currentGbText) }
+        AlertDialog(
+            onDismissRequest = { showEditCacheLimit = false },
+            title = { Text("Song cache limit") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                    OutlinedTextField(
+                        value = text,
+                        onValueChange = { raw -> text = raw.filter(Char::isDigit).take(2) },
+                        label = { Text("Size in GB (1–${AppSettings.MAX_CACHE_LIMIT_GB})") },
+                        placeholder = { Text("Leave blank for Unlimited") },
+                        singleLine = true,
+                        keyboardOptions = androidx.compose.foundation.text.KeyboardOptions(
+                            keyboardType = KeyboardType.Number,
+                        ),
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                    Text(
+                        text = "Presets: 1, 2, 4, 8, 16, 32, 64 GB, or Unlimited",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        listOf(1, 2, 4, 8, 16, 32, 64).forEach { gb ->
+                            TextButton(onClick = {
+                                AppSettings.setAudioCacheLimitBytes(gb.toLong() * 1024L * 1024L * 1024L)
+                                showEditCacheLimit = false
+                            }) {
+                                Text("${gb}G")
+                            }
+                        }
+                        TextButton(onClick = {
+                            AppSettings.setAudioCacheLimitBytes(AppSettings.UNLIMITED_CACHE_LIMIT_BYTES)
+                            showEditCacheLimit = false
+                        }) {
+                            Text("∞")
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    val parsed = text.toIntOrNull()
+                    if (parsed == null) {
+                        AppSettings.setAudioCacheLimitBytes(AppSettings.UNLIMITED_CACHE_LIMIT_BYTES)
+                    } else {
+                        val clampedGb = parsed.coerceIn(AppSettings.MIN_CACHE_LIMIT_GB, AppSettings.MAX_CACHE_LIMIT_GB)
+                        AppSettings.setAudioCacheLimitBytes(clampedGb.toLong() * 1024L * 1024L * 1024L)
+                    }
+                    showEditCacheLimit = false
+                }) {
+                    Text(stringResource(android.R.string.ok))
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showEditCacheLimit = false }) {
+                    Text(stringResource(android.R.string.cancel))
+                }
+            },
+        )
+    }
+
     // Everything in the Cached songs folder goes with it, so say so first.
     if (confirmClearSongCache) {
         AlertDialog(
@@ -2470,7 +2561,7 @@ private const val CACHE_WARNING_MB = 2048
  * Where the cache limit slider's "Unlimited" stop sits: one 512MB step past
  * [AppSettings.MAX_CACHE_LIMIT_BYTES], so the fixed sizes keep their positions.
  */
-private const val CACHE_UNLIMITED_STOP_MB = 10 * 1024 + 512
+private const val CACHE_UNLIMITED_STOP_GB = AppSettings.MAX_CACHE_LIMIT_GB + 1
 
 /** "512 MB", "2 GB", "2.5 GB" — whichever reads more naturally at that size. */
 private fun formatCacheSize(mb: Int): String {

@@ -307,17 +307,48 @@ object Downloads {
         // itself is still mutated under [lock], so two fast taps for one track
         // still resolve to one download.
         val app = context.applicationContext
-        enqueueScope.launch { enqueueNow(app, song, from) }
+        enqueueScope.launch { enqueueNow(app, song, from, smartDownloaded = false) }
     }
 
-    private fun enqueueNow(app: Context, song: Song, from: String?) {
+    /**
+     * Enqueues [song] automatically as a Smart Download if enabled and allowed
+     * on the current network, or refreshes its LRU timestamp if already saved
+     * as a smart download.
+     */
+    fun enqueueSmart(context: Context, song: Song) {
+        if (!AppSettings.smartDownloadsEnabled.value) return
+        val app = context.applicationContext
+        enqueueScope.launch { enqueueNow(app, song, from = null, smartDownloaded = true) }
+    }
+
+    private fun enqueueNow(app: Context, song: Song, from: String?, smartDownloaded: Boolean = false) {
         val id = song.videoId
         // A track already on disk is never re-queued: re-tapping Download is a
         // no-op, not a second file with a second format or a second row.
-        if (alreadyDownloaded(_saved.value, id) { DownloadStore.exists(app, it.toUri()) }) return
+        if (alreadyDownloaded(_saved.value, id) { DownloadStore.exists(app, it.toUri()) }) {
+            val existingMeta = _savedMetadata.value[id]
+            if (existingMeta != null) {
+                if (!smartDownloaded && existingMeta.smartDownloaded) {
+                    // Promote smart download to a permanent manual download.
+                    record(
+                        saved = { it },
+                        meta = { it + (id to existingMeta.copy(smartDownloaded = false)) },
+                    )
+                } else if (smartDownloaded && existingMeta.smartDownloaded) {
+                    // Refresh LRU timestamp on replay so frequently played tracks stay.
+                    val nowSec = System.currentTimeMillis() / 1_000
+                    record(
+                        saved = { it },
+                        meta = { it + (id to existingMeta.copy(dateAddedSeconds = nowSec)) },
+                    )
+                }
+            }
+            return
+        }
         // A copy straight out of the song cache spends no data, so the Wi-Fi
         // rule has nothing to say about it.
         if (!AppSettings.downloadsAllowedNow && !servableFromCache(id)) {
+            if (smartDownloaded) return
             // Distinct from the duplicate-tap no-op below: nothing is in flight
             // here to leave alone, and a refusal nobody is told about reads as a
             // dead button. A download already queued or running started on a
@@ -334,7 +365,7 @@ object Downloads {
             pending[id] = song
             // Persist before scheduling. A process death between these two
             // operations leaves recoverable work, never an invisible queued row.
-            pendingJobs[id] = PendingDownload.from(song, from)
+            pendingJobs[id] = PendingDownload.from(song, from, smartDownloaded = smartDownloaded)
             persistPendingLocked()
         }
         _active.update { it + (id to DownloadState.Queued) }
@@ -554,6 +585,24 @@ object Downloads {
         val deleted = DownloadStore.delete(context, uri)
         forget(videoId)
         deleted
+    }
+
+    /** Evicts oldest [SavedSongMetadata.smartDownloaded] tracks beyond [AppSettings.smartDownloadsLimit]. */
+    suspend fun trimSmartDownloads(context: Context) = withContext(Dispatchers.IO) {
+        val limit = AppSettings.smartDownloadsLimit.value.coerceAtLeast(1)
+        val smartEntries = _savedMetadata.value.values
+            .filter { it.smartDownloaded }
+            .distinctBy { it.uri }
+            .sortedBy { it.dateAddedSeconds ?: 0L }
+        val excess = smartEntries.size - limit
+        if (excess <= 0) return@withContext
+        val toEvict = smartEntries.take(excess)
+        for (entry in toEvict) {
+            val uri = entry.uri.toUri()
+            DownloadStore.delete(context, uri)
+            val matchingIds = _saved.value.filterValues { it == entry.uri }.keys + entry.videoId
+            for (id in matchingIds) forget(id)
+        }
     }
 
     private fun forget(videoId: String) {
@@ -813,6 +862,7 @@ object Downloads {
         uri: Uri,
         downloadFormat: String? = null,
         artworkUri: String? = null,
+        smartDownloaded: Boolean = false,
     ) {
         val ids = setOf(asked.videoId, fetched.videoId)
         // MediaStore supplies this for exported downloads, but app-private and
@@ -851,6 +901,7 @@ object Downloads {
             uri = uri.toString(),
             downloadFormat = downloadFormat,
             dateAddedSeconds = dateAddedSeconds,
+            smartDownloaded = smartDownloaded,
         )
         val metaFetched = SavedSongMetadata(
             videoId = fetched.videoId,
@@ -862,6 +913,7 @@ object Downloads {
             uri = uri.toString(),
             downloadFormat = downloadFormat,
             dateAddedSeconds = dateAddedSeconds,
+            smartDownloaded = smartDownloaded,
         )
         record(
             saved = { it + ids.associateWith { id -> uri.toString() } },
@@ -1315,11 +1367,13 @@ object Downloads {
     private suspend fun transfer(context: Context, song: Song, plan: Prepared) {
         val id = song.videoId
         val track = plan.track
+        val isSmart = synchronized(lock) { pendingJobs[id]?.smartDownloaded == true }
 
         // Already there from a previous run the record lost track of — adopt it
         // rather than writing a second copy beside it.
         plan.alreadyAt?.let { uri ->
-            remember(song, track, uri)
+            remember(song, track, uri, smartDownloaded = isSmart)
+            if (isSmart) trimSmartDownloads(context)
             DownloadSession.done(id)
             clear(id)
             return
@@ -1391,7 +1445,8 @@ object Downloads {
                             artwork = artwork?.await(),
                         )
                     }
-                    remember(song, track, savedUri, route.downloadFormat)
+                    remember(song, track, savedUri, route.downloadFormat, smartDownloaded = isSmart)
+                    if (isSmart) trimSmartDownloads(context)
                     DownloadSession.done(id)
                     clear(id)
                     Log.d(TAG, "saved offline ${if (manifest.dash) "DASH" else "HLS"} package for $name")
@@ -1428,7 +1483,8 @@ object Downloads {
                 val artworkUri = MediaTagger.persistArtwork(context, track.thumbnailUrl, cover)
                 val savedUri = destination.commit()
                 pending = null
-                remember(song, track, savedUri, route.downloadFormat, artworkUri)
+                remember(song, track, savedUri, route.downloadFormat, artworkUri, smartDownloaded = isSmart)
+                if (isSmart) trimSmartDownloads(context)
                 DownloadSession.done(id)
                 clear(id)
                 Log.d(TAG, "saved $name")
@@ -1923,6 +1979,8 @@ internal data class SavedSongMetadata(
     val downloadFormat: String? = null,
     /** Stable creation time for downloads that MediaStore does not index. */
     val dateAddedSeconds: Long? = null,
+    /** True when saved automatically by Smart Downloads (eligible for LRU eviction). */
+    val smartDownloaded: Boolean = false,
 )
 
 /**

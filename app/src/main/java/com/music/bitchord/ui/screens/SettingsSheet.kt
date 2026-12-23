@@ -314,6 +314,8 @@ fun SettingsScreen(
     val exportDownloads by AppSettings.exportDownloads.collectAsStateWithLifecycle()
     val syncDownloadedPlaylists by AppSettings.syncDownloadedPlaylists.collectAsStateWithLifecycle()
     val downloadLikedSongs by AppSettings.downloadLikedSongs.collectAsStateWithLifecycle()
+    val smartDownloadsEnabled by AppSettings.smartDownloadsEnabled.collectAsStateWithLifecycle()
+    val smartDownloadsLimit by AppSettings.smartDownloadsLimit.collectAsStateWithLifecycle()
     val stopOnTaskRemoved by AppSettings.stopOnTaskRemoved.collectAsStateWithLifecycle()
     val hideVolumeBar by AppSettings.hideVolumeBar.collectAsStateWithLifecycle()
     val hidePlayerHandle by AppSettings.hidePlayerHandle.collectAsStateWithLifecycle()
@@ -707,6 +709,26 @@ fun SettingsScreen(
                     onCheckedChange = AppSettings::setDownloadLikedSongs,
                     subtitle = stringResource(R.string.download_liked_songs_subtitle),
                 )
+            }
+            val smartDownloadsTitle = stringResource(R.string.smart_downloads)
+            row(smartDownloadsTitle, "smart", "automatic", "offline", "cache", "recent") {
+                SettingsSubRow(
+                    title = smartDownloadsTitle,
+                    checked = smartDownloadsEnabled,
+                    onCheckedChange = AppSettings::setSmartDownloadsEnabled,
+                    subtitle = stringResource(R.string.smart_downloads_subtitle),
+                )
+            }
+            if (smartDownloadsEnabled) {
+                val smartLimitTitle = stringResource(R.string.smart_downloads_limit)
+                row(smartLimitTitle, "smart", "limit", "songs", "storage") {
+                    SettingsRow(
+                        icon = SfIcons.Storage,
+                        title = smartLimitTitle,
+                        value = stringResource(R.string.smart_downloads_songs_count, smartDownloadsLimit),
+                        onClick = { onOpenChoice(SettingsChoiceKind.SMART_DOWNLOADS_LIMIT) },
+                    )
+                }
             }
         }
 
@@ -3324,6 +3346,7 @@ enum class SettingsChoiceKind(@param:StringRes val title: Int) {
     DOWNLOAD_QUALITY(R.string.download_quality),
     DOWNLOAD_STORAGE(R.string.download_location),
     AUDIO_CACHE_STORAGE(R.string.song_cache_location),
+    SMART_DOWNLOADS_LIMIT(R.string.smart_downloads_limit),
     AUTOMIX_PERFORMANCE(R.string.automix_performance),
     BIT_PERFECT(R.string.bit_perfect_output),
     FONT(R.string.font),
@@ -3490,6 +3513,24 @@ fun SettingsChoicePage(
                         }
                     } else {
                         AppSettings.setDownloadStorage(target)
+                    }
+                    onChosen()
+                }
+            }
+
+            SettingsChoiceKind.SMART_DOWNLOADS_LIMIT -> {
+                val context = LocalContext.current
+                val selected by AppSettings.smartDownloadsLimit.collectAsStateWithLifecycle()
+                val scope = rememberCoroutineScope()
+                ChoiceGroup(
+                    options = AppSettings.SMART_DOWNLOAD_LIMIT_OPTIONS,
+                    selected = selected,
+                    label = { stringResource(R.string.smart_downloads_songs_count, it) },
+                    footer = stringResource(R.string.smart_downloads_limit_footer),
+                ) { limit ->
+                    AppSettings.setSmartDownloadsLimit(limit)
+                    scope.launch {
+                        com.music.bitchord.download.Downloads.trimSmartDownloads(context)
                     }
                     onChosen()
                 }

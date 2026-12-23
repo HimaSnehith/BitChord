@@ -989,6 +989,7 @@ class PlaybackService : MediaLibraryService() {
      * a delivered listen leaves the queue, so a second copy would be sent too.
      */
     private var resonanceThresholdJob: Job? = null
+    private var smartDownloadJob: Job? = null
     private var resonanceCountedStartMs: Long = 0L
 
     /** Whether the play that began at [startMs] was already counted at its threshold. */
@@ -1294,7 +1295,10 @@ class PlaybackService : MediaLibraryService() {
             // ticks, and an unclosed one across a pause is an afternoon on the
             // lock screen arriving as an afternoon of listening.
             if (!isPlaying) ListeningRecorder.onStopped()
-            if (!isPlaying) resonanceThresholdJob?.cancel()
+            if (!isPlaying) {
+                resonanceThresholdJob?.cancel()
+                smartDownloadJob?.cancel()
+            }
 
             // ListenBrainz: "now playing" on play/resume too, not just on
             // transition — a track started from idle or resumed from pause
@@ -1309,6 +1313,7 @@ class PlaybackService : MediaLibraryService() {
                 }
                 submitListenBrainzPlayingNow(song, exoPlayer.currentPosition, durationMs)
                 submitResonancePlayingNow(song, exoPlayer.currentPosition, durationMs)
+                scheduleSmartDownload(song, exoPlayer.currentPosition)
             }
 
             // Discord: a pause has to clear the presence, not just stop
@@ -5000,9 +5005,11 @@ class PlaybackService : MediaLibraryService() {
         listenBrainzStartMs = if (exoPlayer.isPlaying) System.currentTimeMillis() else 0L
         listenBrainzDurationMs = durationMs
         resonanceThresholdJob?.cancel()
+        smartDownloadJob?.cancel()
         if (newSong != null && exoPlayer.isPlaying) {
             submitListenBrainzPlayingNow(newSong, 0L, durationMs)
             submitResonancePlayingNow(newSong, 0L, durationMs)
+            scheduleSmartDownload(newSong, 0L)
         }
 
         // The renderer is still configured for the track that just ended at
@@ -9321,6 +9328,21 @@ class PlaybackService : MediaLibraryService() {
         if (startMs <= 0L || resonanceAlreadyCounted(startMs)) return
         resonanceCountedStartMs = startMs
         submitResonanceFinished(song, startMs, listenBrainzDurationMs)
+    }
+
+    private fun scheduleSmartDownload(song: Song, positionMs: Long) {
+        if (!AppSettings.smartDownloadsEnabled.value) return
+        smartDownloadJob?.cancel()
+        val thresholdMs = 15_000L
+        val remaining = (thresholdMs - positionMs.coerceAtLeast(0L)).coerceAtLeast(0L)
+        smartDownloadJob = scope.launch {
+            if (remaining > 0L) delay(remaining)
+            val exo = player ?: return@launch
+            val current = exo.currentMediaItem?.toSong() ?: return@launch
+            if (current.videoId == song.videoId && exo.isPlaying && exo.currentPosition >= thresholdMs) {
+                com.music.bitchord.download.Downloads.enqueueSmart(this@PlaybackService, song)
+            }
+        }
     }
 
     private fun isResonanceScrobbling(): Boolean =

@@ -1143,6 +1143,11 @@
     <string name="sync_downloaded_playlists_subtitle">Checks twice a day and downloads songs newly added to your downloaded playlists</string>
     <string name="download_liked_songs">Download liked songs</string>
     <string name="download_liked_songs_subtitle">Downloads your Liked Music and every song you like from now on</string>
+    <string name="smart_downloads">Smart downloads</string>
+    <string name="smart_downloads_subtitle">Automatically saves songs you listen to in Downloads instead of relying on cache</string>
+    <string name="smart_downloads_limit">Smart downloads limit</string>
+    <string name="smart_downloads_limit_footer">Only automatically saved songs are rotated when the limit is reached. Manual downloads are never deleted.</string>
+    <string name="smart_downloads_songs_count">%1$d songs</string>
     <string name="playlist_sync_ask_title">New songs in %1$s: %2$d</string>
     <string name="playlist_sync_ask_text">Tap to download</string>
     <string name="playlist_sync_done_title">Added to %1$s: %2$d</string>

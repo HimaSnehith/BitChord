@@ -308,6 +308,12 @@ object AppSettings {
      */
     val downloadLikedSongs = MutableStateFlow(false)
 
+    /** Automatically save played tracks into Downloads (up to [smartDownloadsLimit]) instead of relying on cache. */
+    val smartDownloadsEnabled = MutableStateFlow(false)
+
+    /** Maximum number of auto-saved Smart Downloads retained before oldest smart downloads are trimmed. */
+    val smartDownloadsLimit = MutableStateFlow(DEFAULT_SMART_DOWNLOADS_LIMIT)
+
     /** Whether the active network charges for data. `null` while offline. */
     val meteredConnection = MutableStateFlow<Boolean?>(null)
 
@@ -1221,6 +1227,9 @@ object AppSettings {
         audioCacheStorage.value = readStorageTarget(KEY_AUDIO_CACHE_STORAGE)
         syncDownloadedPlaylists.value = prefs.getBoolean(KEY_SYNC_DOWNLOADED_PLAYLISTS, false)
         downloadLikedSongs.value = prefs.getBoolean(KEY_DOWNLOAD_LIKED_SONGS, false)
+        smartDownloadsEnabled.value = prefs.getBoolean(KEY_SMART_DOWNLOADS_ENABLED, false)
+        smartDownloadsLimit.value = prefs.getInt(KEY_SMART_DOWNLOADS_LIMIT, DEFAULT_SMART_DOWNLOADS_LIMIT)
+            .coerceIn(MIN_SMART_DOWNLOADS_LIMIT, MAX_SMART_DOWNLOADS_LIMIT)
         crossfadeSeconds.value = prefs.getInt(KEY_CROSSFADE, 0)
         smartFadeEnabled.value = prefs.getBoolean(KEY_SMART_FADE, false)
         hapticFeedbackEnabled.value = prefs.getBoolean(KEY_HAPTIC_FEEDBACK, true)
@@ -2274,6 +2283,17 @@ object AppSettings {
         prefs.edit().putBoolean(KEY_DOWNLOAD_LIKED_SONGS, value).apply()
     }
 
+    fun setSmartDownloadsEnabled(value: Boolean) {
+        smartDownloadsEnabled.value = value
+        prefs.edit().putBoolean(KEY_SMART_DOWNLOADS_ENABLED, value).apply()
+    }
+
+    fun setSmartDownloadsLimit(value: Int) {
+        val clamped = value.coerceIn(MIN_SMART_DOWNLOADS_LIMIT, MAX_SMART_DOWNLOADS_LIMIT)
+        smartDownloadsLimit.value = clamped
+        prefs.edit().putInt(KEY_SMART_DOWNLOADS_LIMIT, clamped).apply()
+    }
+
     fun setLastfmPrimaryArtistOnly(value: Boolean) {
         lastfmPrimaryArtistOnly.value = value
         prefs.edit().putBoolean(KEY_LASTFM_PRIMARY_ARTIST_ONLY, value).apply()
@@ -2719,6 +2739,11 @@ object AppSettings {
     /** The cache limit with no ceiling: only free storage bounds it. */
     const val UNLIMITED_CACHE_LIMIT_BYTES = Long.MAX_VALUE
 
+    const val DEFAULT_SMART_DOWNLOADS_LIMIT = 100
+    const val MIN_SMART_DOWNLOADS_LIMIT = 25
+    const val MAX_SMART_DOWNLOADS_LIMIT = 500
+    val SMART_DOWNLOAD_LIMIT_OPTIONS = listOf(25, 50, 100, 200, 500)
+
     const val MIN_LYRICS_OFFSET_MS = -5_000
     const val MAX_LYRICS_OFFSET_MS = 5_000
 
@@ -2745,6 +2770,8 @@ object AppSettings {
     private const val KEY_AUDIO_CACHE_STORAGE = "audio_cache_storage"
     private const val KEY_SYNC_DOWNLOADED_PLAYLISTS = "sync_downloaded_playlists"
     private const val KEY_DOWNLOAD_LIKED_SONGS = "download_liked_songs"
+    private const val KEY_SMART_DOWNLOADS_ENABLED = "smart_downloads_enabled"
+    private const val KEY_SMART_DOWNLOADS_LIMIT = "smart_downloads_limit"
     private const val KEY_CROSSFADE = "crossfade_seconds"
     private const val KEY_SMART_FADE = "smart_fade_enabled"
     private const val KEY_HAPTIC_FEEDBACK = "haptic_feedback_enabled"

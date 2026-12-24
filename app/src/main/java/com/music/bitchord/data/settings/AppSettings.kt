@@ -309,7 +309,7 @@ object AppSettings {
     val downloadLikedSongs = MutableStateFlow(false)
 
     /** Automatically save played tracks into Downloads (up to [smartDownloadsLimit]) instead of relying on cache. */
-    val smartDownloadsEnabled = MutableStateFlow(false)
+    val smartDownloadsEnabled = MutableStateFlow(true)
 
     /** Maximum number of auto-saved Smart Downloads retained before oldest smart downloads are trimmed. */
     val smartDownloadsLimit = MutableStateFlow(DEFAULT_SMART_DOWNLOADS_LIMIT)
@@ -1227,9 +1227,16 @@ object AppSettings {
         audioCacheStorage.value = readStorageTarget(KEY_AUDIO_CACHE_STORAGE)
         syncDownloadedPlaylists.value = prefs.getBoolean(KEY_SYNC_DOWNLOADED_PLAYLISTS, false)
         downloadLikedSongs.value = prefs.getBoolean(KEY_DOWNLOAD_LIKED_SONGS, false)
-        smartDownloadsEnabled.value = prefs.getBoolean(KEY_SMART_DOWNLOADS_ENABLED, false)
+        val smartDefaultFirstRun = !prefs.contains(KEY_SMART_DOWNLOADS_ENABLED)
+        smartDownloadsEnabled.value = prefs.getBoolean(KEY_SMART_DOWNLOADS_ENABLED, true)
         smartDownloadsLimit.value = prefs.getInt(KEY_SMART_DOWNLOADS_LIMIT, DEFAULT_SMART_DOWNLOADS_LIMIT)
             .coerceIn(MIN_SMART_DOWNLOADS_LIMIT, MAX_SMART_DOWNLOADS_LIMIT)
+        if (smartDefaultFirstRun && smartDownloadsEnabled.value) {
+            prefs.edit().putBoolean(KEY_SMART_DOWNLOADS_ENABLED, true).apply()
+            if (audioCacheLimitBytes.value > DEFAULT_CACHE_LIMIT_BYTES) {
+                setAudioCacheLimitBytes(DEFAULT_CACHE_LIMIT_BYTES)
+            }
+        }
         crossfadeSeconds.value = prefs.getInt(KEY_CROSSFADE, 0)
         smartFadeEnabled.value = prefs.getBoolean(KEY_SMART_FADE, false)
         hapticFeedbackEnabled.value = prefs.getBoolean(KEY_HAPTIC_FEEDBACK, true)
@@ -2286,6 +2293,9 @@ object AppSettings {
     fun setSmartDownloadsEnabled(value: Boolean) {
         smartDownloadsEnabled.value = value
         prefs.edit().putBoolean(KEY_SMART_DOWNLOADS_ENABLED, value).apply()
+        if (value && audioCacheLimitBytes.value > DEFAULT_CACHE_LIMIT_BYTES) {
+            setAudioCacheLimitBytes(DEFAULT_CACHE_LIMIT_BYTES)
+        }
     }
 
     fun setSmartDownloadsLimit(value: Int) {

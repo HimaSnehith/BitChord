@@ -17,7 +17,7 @@ Before accepting any hunk from `upstream/main`:
 3. **ABI Split Support (`app/build.gradle.kts`)**: Preserve `val targetAbi = providers.gradleProperty("abi").orNull...` in `splits.abi` so `-Pabi=arm64-v8a` builds only `arm64-v8a` directly into `app\build\outputs\apk\prod\release\`.
 4. **Monochrome & Matching**: Keep `MonochromeEndpoints`, `MonochromeSession`, `MonochromeClient`, `MonochromeVerifyAlert`, `MonochromeSessionRow` (colored dot + 1s timer + pill buttons in `SourcesScreen.kt`), and `TrackMatcher` (`asideLanguages`, `secondaryArtistQuery`, `- Topic`).
 5. **Signing & Secrets**: Never commit or overwrite `keystore.properties` or `bitchord-release.jks`.
-6. **No Auto-Push**: Stop after local verification and report diffs; never run `git push` unless explicitly instructed.
+6. **Push Policy**: Upstream merges may be committed and pushed after passing this checklist and verifying the working tree is clean. Never push new feature development unless explicitly instructed.
 
 ## 2. Build & Install Single-ABI Release APK (Windows PowerShell)
 ```powershell

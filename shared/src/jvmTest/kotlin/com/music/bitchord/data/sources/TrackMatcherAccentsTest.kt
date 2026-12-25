@@ -17,6 +17,40 @@ class TrackMatcherAccentsTest {
     ) = Song(videoId = id, title = title, artist = artist, thumbnailUrl = null, albumName = album, durationText = duration)
 
     @Test
+    fun distinctNonSingleNonCompilationAlbumIsRejected() {
+        val dubbed = song(
+            title = "Dheera Dheera",
+            artist = "M.M. Keeravani",
+            album = "Dheera",
+            duration = "4:48",
+            id = "dub",
+        )
+        val single = song(
+            title = "Dheera Dheera",
+            artist = "M.M. Keeravani",
+            album = "Dheera Dheera",
+            duration = "4:48",
+            id = "single",
+        )
+        val compilation = song(
+            title = "Dheera Dheera",
+            artist = "M.M. Keeravani",
+            album = "Best of M.M. Keeravani",
+            duration = "4:48",
+            id = "comp",
+        )
+        val target = TrackMatcher.Target(
+            title = "Dheera Dheera",
+            artist = "M.M. Keeravani",
+            durationSec = 288,
+            album = "Magadheera",
+        )
+        assertNull(TrackMatcher.score(dubbed, target))
+        assertTrue(TrackMatcher.score(single, target) != null)
+        assertTrue(TrackMatcher.score(compilation, target) != null)
+    }
+
+    @Test
     fun conflictingRegionalLanguageTagsAreRejected() {
         val tamil = song(
             title = "Odiyamma (From \"Hi Nanna\") [TAMIL]",

@@ -307,13 +307,14 @@ object TrackMatcher {
                 !target.isVideo && withinSeconds(candidate, target, CREDIT_OVERRIDE_SEC)
             }
             ?: return null
+        val album = albumScore(target.album, candidate.albumName, wanted.core, got.core) ?: return null
         val explicit = explicitScore(target.isExplicit, candidate.isExplicit) ?: return null
         val language = when {
             wantedLanguages.isNotEmpty() && (wantedLanguages intersect gotLanguages).isNotEmpty() -> LANGUAGE_EXACT
             wantedLanguages.isEmpty() && gotLanguages.isNotEmpty() -> -LANGUAGE_UNASKED_PENALTY
             else -> 0
         }
-        return BASE + artist + duration + albumScore(target.album, candidate.albumName) + explicit +
+        return BASE + artist + duration + album + explicit +
                 language + contextScore(wanted, got)
     }
 
@@ -797,13 +798,32 @@ object TrackMatcher {
      * Exact release agreement is deliberately stronger than the difference
      * between a tight and a loose runtime. That lets the known album beat a
      * different release whose duration happens to be one second closer.
-     * A disagreement is not a veto: compilations and reissues can contain the
-     * same master, and title/artist/runtime still have to do their usual work.
+     * When both sides name distinct albums and the candidate is neither a
+     * self-titled single nor a compilation, reject it so dubbed film editions
+     * with identical titles (e.g. "Magadheera" vs "Dheera") don't slip through.
      */
-    private fun albumScore(wanted: String?, got: String?): Int {
+    private fun albumScore(
+        wanted: String?,
+        got: String?,
+        wantedCore: String = "",
+        gotCore: String = "",
+    ): Int? {
         val want = albumKey(wanted) ?: return 0
         val have = albumKey(got) ?: return 0
-        return if (want == have) ALBUM_EXACT else 0
+        if (want == have) return ALBUM_EXACT
+        val wantedTitleKey = wantedCore.replace(NON_ALNUM, "")
+        val gotTitleKey = gotCore.replace(NON_ALNUM, "")
+        if (have.isNotEmpty() && (have == wantedTitleKey || have == gotTitleKey)) return 0
+        if (isCompilationAlbum(got)) return 0
+        return null
+    }
+
+    private fun isCompilationAlbum(album: String?): Boolean {
+        val text = normalize(album.orEmpty()).trim()
+        if (text.isEmpty()) return false
+        return text.split(WORD_SPLIT)
+            .map { foldLatin(it).replace(NON_ALNUM, "") }
+            .any { it in COMPILATION_ALBUM_WORDS }
     }
 
     /**
@@ -1101,6 +1121,12 @@ object TrackMatcher {
     private val ALBUM_NOISE_WORDS = setOf(
         "album", "deluxe", "edition", "expanded", "remaster", "remastered",
         "version", "explicit", "clean", "bonus", "anniversary",
+    )
+
+    private val COMPILATION_ALBUM_WORDS = setOf(
+        "hits", "hit", "best", "greatest", "collection", "essentials",
+        "anthology", "classics", "top", "trending", "playlist", "jukebox",
+        "mashup", "nonstop", "vol", "volume", "favorites", "favourites",
     )
 
     /** Trailing labels an upload hangs on a title with no brackets to hold them. */
